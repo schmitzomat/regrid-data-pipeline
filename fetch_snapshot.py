@@ -887,8 +887,9 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
 
 
 PRICE_CACHE_BIDS = [
-    "DE-LU", "FR", "AT", "CH", "NL", "BE", "ES", "PT", "IT-North", "PL",
-    "CZ", "DK1", "DK2", "NO1", "NO2", "SE3", "SE4", "FI", "GR", "RO", "HU", "SK", "HR", "SI",
+    "DE-LU", "FR", "AT", "CH", "NL", "BE", "ES", "PT", "IT-North", "IT-South", "PL",
+    "CZ", "DK1", "DK2", "NO1", "NO2", "NO3", "NO4", "NO5", "SE1", "SE2", "SE3", "SE4",
+    "FI", "GR", "RO", "BG", "RS", "HU", "SK", "HR", "SI", "EE", "LV", "LT",
 ]
 
 
