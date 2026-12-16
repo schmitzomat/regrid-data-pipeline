@@ -12,16 +12,23 @@ Optional GitHub Secrets (never stored in the Android APK):
 """
 
 from __future__ import annotations
+import base64
+import csv
+import io
 import json
 import math
 import os
+import re
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 OUT_DIR = Path("out")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -100,8 +107,26 @@ ENTSOE_PSR_MAP = {
 }
 
 
-def http_get(url: str, timeout: int = 18) -> tuple[int, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def http_get(url: str, timeout: int = 18, headers: dict | None = None) -> tuple[int, str]:
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception:
+        return -1, ""
+
+
+def http_post_form(url: str, form_dict: dict[str, str], headers: dict | None = None, timeout: int = 15) -> tuple[int, str]:
+    hdrs = {"User-Agent": USER_AGENT, "Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        hdrs.update(headers)
+    data = urllib.parse.urlencode(form_dict).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -1246,26 +1271,41 @@ def compute_germany_gsi_map(now_utc: datetime, prev_gsi: dict | None) -> tuple[d
         return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
-def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[dict | None, dict]:
+def fetch_expansion_and_gas(
+    now_utc: datetime,
+    prev_exp: dict | None,
+    gie_api_key: str = "",
+) -> tuple[dict | None, dict]:
     """
     Fetches 1x/day German multi-year installed capacity growth (Solar, Wind, Battery) from Energy-Charts
-    (CC BY 4.0) + optional public German gas storage fill level.
+    (CC BY 4.0), GIE AGSI+ & ALSI+ gas/LNG storage metrics, and full-year 2025 vs 2026 DE-LU spot records.
     """
     now_ts = int(now_utc.timestamp())
+    cur_year = now_utc.year
+    prev_year = cur_year - 1
+
     has_inflated_cache = isinstance(prev_exp, dict) and any(
         float(y.get("solar_gw", 0) or 0) > 200.0 for y in prev_exp.get("years", [])
     )
-    if isinstance(prev_exp, dict) and prev_exp.get("years") and not has_inflated_cache:
-        if now_ts - int(prev_exp.get("generated_at_utc", 0)) < 43200:  # 12h TTL
-            return prev_exp, {
-                "source_id": "expansion_and_gas",
-                "status": "OK",
-                "zones_updated": len(prev_exp.get("years", [])),
-                "message": "Ausbau-Daten im Tages-Cache",
-            }
+    prev_records = {int(r["year"]): r for r in (prev_exp or {}).get("yearly_records", []) if isinstance(r, dict) and "year" in r}
+    has_rich_gas = isinstance((prev_exp or {}).get("gas_storage"), dict) and (prev_exp["gas_storage"].get("eu_fill_pct") is not None)
+    if (
+        isinstance(prev_exp, dict)
+        and prev_exp.get("years")
+        and not has_inflated_cache
+        and prev_year in prev_records
+        and cur_year in prev_records
+        and (has_rich_gas or not gie_api_key)
+        and (now_ts - int(prev_exp.get("generated_at_utc", 0)) < 64800)  # 18h TTL
+    ):
+        return prev_exp, {
+            "source_id": "expansion_and_gas",
+            "status": "OK",
+            "zones_updated": len(prev_exp.get("years", [])),
+            "message": "Ausbau, Gas & Jahresrekorde im 18h-Cache",
+        }
 
     years_out: list[dict] = []
-    cur_year = now_utc.year
     code, body = http_get("https://api.energy-charts.info/installed_power?country=de&time_step=yearly", timeout=20)
     if code == 200 and body:
         try:
@@ -1310,43 +1350,687 @@ def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[d
     if not years_out and isinstance(prev_exp, dict):
         years_out = prev_exp.get("years", [])
 
-    # Optional German gas storage fill level from public open data (graceful null if unavailable)
+    # GIE AGSI+ (DE + EU gas storage + YoY + 12m history) & ALSI+ (LNG) with mandatory attribution
     gas_info = (prev_exp or {}).get("gas_storage") if isinstance(prev_exp, dict) else None
+    gie_hdr = {"x-key": gie_api_key} if gie_api_key else None
     try:
-        g_code, g_body = http_get("https://agsi.gie.eu/api?country=de&size=2", timeout=10)
+        g_code, g_body = http_get("https://agsi.gie.eu/api?country=de&size=370", timeout=16, headers=gie_hdr)
         if g_code == 200 and g_body:
             gd = json.loads(g_body).get("data", [])
             if gd and gd[0].get("full") is not None:
+                d0 = gd[0]
+                last_year_fill = None
+                if len(gd) >= 340 and gd[-1].get("full") is not None:
+                    last_year_fill = round(float(gd[-1]["full"]), 1)
+                else:
+                    target_yoy = (now_utc - timedelta(days=364)).strftime("%Y-%m-%d")
+                    for row in reversed(gd):
+                        if str(row.get("gasDayStart", "")) <= target_yoy and row.get("full") is not None:
+                            last_year_fill = round(float(row["full"]), 1)
+                            break
+
+                # Monthly 12-month history (one sample per YYYY-MM)
+                month_map: dict[str, float] = {}
+                for row in gd:
+                    ds = str(row.get("gasDayStart", ""))
+                    if len(ds) >= 7 and row.get("full") is not None:
+                        ym = ds[:7]
+                        if ym not in month_map:
+                            month_map[ym] = round(float(row["full"]), 1)
+                monthly_hist = [[ym, month_map[ym]] for ym in sorted(month_map.keys())[-12:]]
+
+                eu_fill = None
+                eu_c, eu_b = http_get("https://agsi.gie.eu/api?type=eu&size=2", timeout=12, headers=gie_hdr)
+                if eu_c == 200 and eu_b:
+                    eu_d = json.loads(eu_b).get("data", [])
+                    if eu_d and eu_d[0].get("full") is not None:
+                        eu_fill = round(float(eu_d[0]["full"]), 1)
+
+                lng_de = None
+                lng_eu = None
+                lng_send_out = None
+                if gie_hdr:
+                    ac, ab = http_get("https://alsi.gie.eu/api?country=de&size=2", timeout=12, headers=gie_hdr)
+                    if ac == 200 and ab:
+                        ad = json.loads(ab).get("data", [])
+                        if ad:
+                            if ad[0].get("full") is not None:
+                                lng_de = round(float(ad[0]["full"]), 1)
+                            if ad[0].get("sendOut") is not None:
+                                lng_send_out = round(float(ad[0]["sendOut"]), 1)
+                    aec, aeb = http_get("https://alsi.gie.eu/api?type=eu&size=2", timeout=12, headers=gie_hdr)
+                    if aec == 200 and aeb:
+                        aed = json.loads(aeb).get("data", [])
+                        if aed and aed[0].get("full") is not None:
+                            lng_eu = round(float(aed[0]["full"]), 1)
+
                 gas_info = {
-                    "fill_pct": round(float(gd[0]["full"]), 1),
-                    "gas_day": str(gd[0].get("gasDayStart", "")),
-                    "trend_pct": round(float(gd[0].get("trend") or 0.0), 2),
+                    "fill_pct": round(float(d0["full"]), 1),
+                    "twh": round(float(d0.get("gasInStorage") or 0.0), 1),
+                    "gas_day": str(d0.get("gasDayStart", "")),
+                    "trend_pct": round(float(d0.get("trend") or 0.0), 2),
+                    "injection_gwh": round(float(d0.get("injection") or 0.0), 1),
+                    "withdrawal_gwh": round(float(d0.get("withdrawal") or 0.0), 1),
+                    "eu_fill_pct": eu_fill,
+                    "last_year_fill_pct": last_year_fill,
+                    "monthly_history": monthly_hist,
+                    "lng_fill_pct_de": lng_de,
+                    "lng_fill_pct_eu": lng_eu,
+                    "lng_send_out_gwh": lng_send_out,
+                    "source": "GIE AGSI+ / ALSI+",
                 }
     except Exception:
         pass
+
+    # Full-year DE-LU wholesale price records (prev_year cached forever + cur_year daily)
+    yearly_records_out: list[dict] = []
+    today_iso = now_utc.strftime("%Y-%m-%d")
+    for yr in (cur_year, prev_year):
+        cached_rec = prev_records.get(yr)
+        if yr == prev_year and cached_rec and float(cached_rec.get("avg_spot", 0) or 0) != 0.0:
+            yearly_records_out.append(cached_rec)
+            continue
+        if yr == cur_year and cached_rec and (now_ts - int(cached_rec.get("updated_utc", 0)) < 43200):
+            yearly_records_out.append(cached_rec)
+            continue
+        s_iso = f"{yr}-01-01"
+        e_iso = today_iso if yr == cur_year else f"{yr}-12-31"
+        p_code, p_body = http_get(f"https://api.energy-charts.info/price?bzn=DE-LU&start={s_iso}&end={e_iso}", timeout=26)
+        rec = None
+        if p_code == 200 and p_body:
+            try:
+                pr = json.loads(p_body)
+                ts_arr = pr.get("unix_seconds", [])
+                val_arr = pr.get("price", [])
+                pairs = [(int(t), float(v)) for t, v in zip(ts_arr, val_arr) if v is not None]
+                if len(pairs) > 50:
+                    dts = []
+                    for i in range(len(pairs)):
+                        dt_s = (pairs[i + 1][0] - pairs[i][0]) if i + 1 < len(pairs) else (pairs[i][0] - pairs[i - 1][0])
+                        dts.append(max(0.25, min(1.0, dt_s / 3600.0)))
+                    neg_h = sum(dts[i] for i, (_, v) in enumerate(pairs) if v <= 0.0)
+                    min_pair = min(pairs, key=lambda x: x[1])
+                    max_pair = max(pairs, key=lambda x: x[1])
+                    avg_s = sum(v for _, v in pairs) / len(pairs)
+                    rec = {
+                        "year": yr,
+                        "neg_hours": round(neg_h, 1),
+                        "min_spot": round(min_pair[1], 2),
+                        "min_ts": min_pair[0],
+                        "max_spot": round(max_pair[1], 2),
+                        "max_ts": max_pair[0],
+                        "avg_spot": round(avg_s, 2),
+                        "is_full_year": (yr < cur_year),
+                        "updated_utc": now_ts,
+                    }
+            except Exception:
+                pass
+        if rec:
+            yearly_records_out.append(rec)
+        elif cached_rec:
+            yearly_records_out.append(cached_rec)
+        time.sleep(1.5)
 
     out = {
         "generated_at_utc": now_ts,
         "years": years_out,
         "gas_storage": gas_info,
+        "yearly_records": yearly_records_out,
     }
     return out, {
         "source_id": "expansion_and_gas",
         "status": "OK" if years_out else "PARTIAL",
         "zones_updated": len(years_out),
-        "message": f"{len(years_out)} Ausbau-Jahre DE (2010–{cur_year})",
+        "message": f"{len(years_out)} Ausbau-Jahre · Gas {gas_info.get('fill_pct', '--') if gas_info else '--'} %",
     }
 
 
+def fetch_openelectricity_au(api_key: str, now_utc: datetime) -> tuple[list[dict], dict]:
+    """
+    Fetches compact AU NEM & WEM live generation summaries via Open Electricity API v4 (CC BY-NC 4.0).
+    Only compact summary values are stored and strictly AES-256 encrypted via Option A (no raw bulk distribution!).
+    """
+    if not api_key:
+        return [], {"source_id": "openelectricity", "status": "SKIPPED", "zones_updated": 0, "message": "Kein Key"}
+
+    hdrs = {"Authorization": f"Bearer {api_key}"}
+    ft_map = {
+        "solar": "solar",
+        "wind": "wind_onshore",
+        "hydro": "hydro",
+        "bioenergy": "biomass",
+        "coal": "hard_coal",
+        "gas": "gas",
+        "distillate": "oil",
+        "oil": "oil",
+    }
+    zones_out = []
+    for net, zid, name_de in (("NEM", "AU-NEM", "Australien (Ost/Süd NEM)"), ("WEM", "AU-WEM", "Australien (West WEM)")):
+        url = f"https://api.openelectricity.org.au/v4/data/network/{net}?metrics=power&interval=1h&secondary_grouping=fueltech_group&limit=3"
+        code, body = http_get(url, timeout=16, headers=hdrs)
+        if code != 200 or not body:
+            continue
+        try:
+            root = json.loads(body)
+            gen_mw: dict[str, float] = {}
+            for block in root.get("data", []):
+                for res in block.get("results", []):
+                    cols = res.get("columns", {}) if isinstance(res.get("columns"), dict) else {}
+                    ft = str(cols.get("fueltech_group") or res.get("name") or "").lower()
+                    pts = res.get("data", [])
+                    vals = [float(p[1]) for p in pts if isinstance(p, list) and len(p) >= 2 and p[1] is not None]
+                    if not vals:
+                        continue
+                    v = max(0.0, vals[-1])
+                    mapped = ft_map.get(ft)
+                    if not mapped and "solar" in ft:
+                        mapped = "solar"
+                    elif not mapped and "wind" in ft:
+                        mapped = "wind_onshore"
+                    elif not mapped and "coal" in ft:
+                        mapped = "hard_coal"
+                    elif not mapped and "gas" in ft:
+                        mapped = "gas"
+                    elif not mapped and "hydro" in ft:
+                        mapped = "hydro"
+                    if mapped:
+                        gen_mw[mapped] = gen_mw.get(mapped, 0.0) + v
+            metrics = compute_mix_metrics(gen_mw)
+            if metrics:
+                zones_out.append({
+                    "zone_id": zid,
+                    "name_de": name_de,
+                    "country_code": "AU",
+                    "region": "GLOBAL",
+                    "data_tier": "LIVE",
+                    "updated_utc": int(now_utc.timestamp()),
+                    **metrics,
+                    "source": "Open Electricity (CC BY-NC 4.0)",
+                })
+        except Exception:
+            pass
+
+    return zones_out, {
+        "source_id": "openelectricity",
+        "status": "OK" if zones_out else "ERROR",
+        "zones_updated": len(zones_out),
+        "message": f"{len(zones_out)} AU-Netze live" if zones_out else "Keine AU-Daten",
+    }
+
+
+def fetch_fingrid_fi(api_key: str, now_utc: datetime) -> tuple[dict | None, dict]:
+    """Fetches 3-min Finnish live mix from Fingrid Open Data (CC BY 4.0)."""
+    if not api_key:
+        return None, {"source_id": "fingrid", "status": "SKIPPED", "zones_updated": 0, "message": "Kein Key"}
+    hdrs = {"x-api-key": api_key}
+    start_iso = (now_utc - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ds_map = {188: "nuclear", 181: "wind_onshore", 191: "hydro", 205: "biomass"}
+    gen_mw: dict[str, float] = {}
+    tot_prod = 0.0
+    for dsid, key in list(ds_map.items()) + [(192, "_total")]:
+        url = f"https://data.fingrid.fi/api/datasets/{dsid}/data?startTime={urllib.parse.quote(start_iso)}&endTime={urllib.parse.quote(end_iso)}&pageSize=3&sortBy=startTime&sortOrder=desc"
+        code, body = http_get(url, timeout=12, headers=hdrs)
+        if code != 200 or not body:
+            continue
+        try:
+            rows = json.loads(body).get("data", [])
+            if rows and rows[0].get("value") is not None:
+                v = max(0.0, float(rows[0]["value"]))
+                if key == "_total":
+                    tot_prod = v
+                else:
+                    gen_mw[key] = v
+        except Exception:
+            pass
+    known_sum = sum(gen_mw.values())
+    if tot_prod > known_sum + 20.0:
+        gen_mw["other"] = tot_prod - known_sum
+    metrics = compute_mix_metrics(gen_mw)
+    if not metrics:
+        return None, {"source_id": "fingrid", "status": "ERROR", "zones_updated": 0, "message": "Keine FI-Daten"}
+    snap = {
+        "zone_id": "FI",
+        "name_de": "Finnland",
+        "country_code": "FI",
+        "region": "EUROPE",
+        "data_tier": "LIVE",
+        "updated_utc": int(now_utc.timestamp()),
+        **metrics,
+        "source": "Fingrid Open Data (CC BY 4.0)",
+    }
+    return snap, {"source_id": "fingrid", "status": "OK", "zones_updated": 1, "message": "Finnland 3-Min Live"}
+
+
+def fetch_rte_fr(client_id: str, client_secret: str, now_utc: datetime) -> tuple[dict | None, float | None, float | None, dict]:
+    """Fetches official French live generation mix & nuclear availability via RTE API (Licence Ouverte 2.0)."""
+    if not client_id or not client_secret:
+        return None, None, None, {"source_id": "rte_fr", "status": "SKIPPED", "zones_updated": 0, "message": "Kein Key"}
+
+    b64 = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+    t_code, t_body = http_post_form(
+        "https://digital.iservices.rte-france.com/token/oauth/",
+        {"grant_type": "client_credentials"},
+        headers={"Authorization": f"Basic {b64}"},
+    )
+    if t_code != 200 or not t_body:
+        return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": f"Auth HTTP {t_code}"}
+    try:
+        tok = json.loads(t_body).get("access_token", "")
+        if not tok:
+            return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": "Kein Token"}
+        paris = ZoneInfo("Europe/Paris")
+        p_now = now_utc.astimezone(paris)
+        p_start = (p_now - timedelta(hours=3)).isoformat(timespec="seconds")
+        p_end = p_now.isoformat(timespec="seconds")
+        url = (
+            "https://digital.iservices.rte-france.com/open_api/actual_generation/v1/"
+            f"actual_generations_per_production_type?start_date={urllib.parse.quote(p_start)}&end_date={urllib.parse.quote(p_end)}"
+        )
+        code, body = http_get(url, timeout=16, headers={"Authorization": f"Bearer {tok}"})
+        if code != 200 or not body:
+            return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+        gen_mw: dict[str, float] = {}
+        for item in json.loads(body).get("actual_generations_per_production_type", []):
+            pt = str(item.get("production_type", "")).upper()
+            vals = [v.get("value") for v in item.get("values", []) if v.get("value") is not None]
+            if not vals:
+                continue
+            mw = max(0.0, float(vals[-1]))
+            if "NUCLEAR" in pt:
+                gen_mw["nuclear"] = gen_mw.get("nuclear", 0.0) + mw
+            elif "SOLAR" in pt:
+                gen_mw["solar"] = gen_mw.get("solar", 0.0) + mw
+            elif "WIND_OFFSHORE" in pt:
+                gen_mw["wind_offshore"] = gen_mw.get("wind_offshore", 0.0) + mw
+            elif "WIND" in pt:
+                gen_mw["wind_onshore"] = gen_mw.get("wind_onshore", 0.0) + mw
+            elif "HYDRAULIC" in pt or "HYDRO" in pt:
+                gen_mw["hydro"] = gen_mw.get("hydro", 0.0) + mw
+            elif "BIO" in pt:
+                gen_mw["biomass"] = gen_mw.get("biomass", 0.0) + mw
+            elif "GAS" in pt:
+                gen_mw["gas"] = gen_mw.get("gas", 0.0) + mw
+            elif "COAL" in pt:
+                gen_mw["hard_coal"] = gen_mw.get("hard_coal", 0.0) + mw
+            elif "OIL" in pt:
+                gen_mw["oil"] = gen_mw.get("oil", 0.0) + mw
+        metrics = compute_mix_metrics(gen_mw)
+        if not metrics:
+            return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": "FR Mix leer"}
+        fr_nuc = round(gen_mw.get("nuclear", 0.0), 1)
+        fr_nuc_pct = round(min(100.0, (fr_nuc / 61370.0) * 100.0), 1) if fr_nuc > 0 else None
+        snap = {
+            "zone_id": "FR",
+            "name_de": "Frankreich",
+            "country_code": "FR",
+            "region": "EUROPE",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "RTE France éCO2mix (Licence Ouverte 2.0)",
+        }
+        return snap, fr_nuc, fr_nuc_pct, {"source_id": "rte_fr", "status": "OK", "zones_updated": 1, "message": f"FR Live · AKW {fr_nuc_pct or '--'} %"}
+    except Exception as e:
+        return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+def fetch_energinet_dk_and_elia_be(now_utc: datetime) -> tuple[dict[str, float], float | None, float | None]:
+    """Fetches 5-min DK1/DK2 CO2 from Energi Data Service & latest BE imbalance price from Elia Open Data."""
+    dk_co2: dict[str, float] = {}
+    code, body = http_get("https://api.energidataservice.dk/dataset/CO2Emis?limit=8&sort=Minutes5UTC%20DESC", timeout=12)
+    if code == 200 and body:
+        try:
+            for r in json.loads(body).get("records", []):
+                area = str(r.get("PriceArea", "")).upper()
+                val = r.get("CO2Emission")
+                if area in ("DK1", "DK2") and area not in dk_co2 and val is not None:
+                    dk_co2[area] = round(float(val), 1)
+        except Exception:
+            pass
+
+    be_imb_price = None
+    be_sys_imb = None
+    ec, eb = http_get("https://opendata.elia.be/api/explore/v2.1/catalog/datasets/ods134/records?order_by=datetime%20DESC&limit=1", timeout=12)
+    if ec == 200 and eb:
+        try:
+            res = json.loads(eb).get("results", [])
+            if res:
+                if res[0].get("imbalanceprice") is not None:
+                    be_imb_price = round(float(res[0]["imbalanceprice"]), 2)
+                if res[0].get("systemimbalance") is not None:
+                    be_sys_imb = round(float(res[0]["systemimbalance"]), 1)
+        except Exception:
+            pass
+    return dk_co2, be_imb_price, be_sys_imb
+
+
+def fetch_grid_events(
+    now_utc: datetime,
+    prev_events: dict | None,
+    entsoe_key: str,
+    ntp_id: str,
+    ntp_secret: str,
+    fr_nuc_mw: float | None,
+    fr_nuc_pct: float | None,
+    be_imb_price: float | None,
+    be_sys_imb: float | None,
+) -> tuple[dict | None, dict]:
+    """
+    2h cached Grid-Nerd events bundle: ENTSO-E A77/A80 plant unavailabilities (DE-LU & FR),
+    compact Netztransparenz daily aggregate (reBAP/Redispatch), Elia BE imbalance & RTE FR nuclear.
+    """
+    now_ts = int(now_utc.timestamp())
+    if (
+        isinstance(prev_events, dict)
+        and (now_ts - int(prev_events.get("generated_at_utc", 0)) < 7200)
+        and (prev_events.get("outages") or prev_events.get("fr_nuclear_avail_pct") is not None)
+    ):
+        # Always freshen live Elia/RTE numbers even during 2h outage cache
+        out = dict(prev_events)
+        if fr_nuc_mw is not None:
+            out["fr_nuclear_mw"] = fr_nuc_mw
+        if fr_nuc_pct is not None:
+            out["fr_nuclear_avail_pct"] = fr_nuc_pct
+        if be_imb_price is not None:
+            out["be_imbalance_eur_mwh"] = be_imb_price
+        if be_sys_imb is not None:
+            out["be_system_imbalance_mw"] = be_sys_imb
+        return out, {"source_id": "grid_events", "status": "OK", "zones_updated": len(out.get("outages", [])), "message": "Kraftwerks- & Netz-Cache aktiv"}
+
+    outages: list[dict] = []
+    de_offline_mw = 0.0
+    fr_offline_mw = 0.0
+    if entsoe_key:
+        p_start = (now_utc - timedelta(hours=2)).strftime("%Y%m%d%H00")
+        p_end = (now_utc + timedelta(days=2)).strftime("%Y%m%d%H00")
+        for doc_type in ("A80", "A77"):
+            for country_lbl, eic in (("Deutschland", "10Y1001A1001A82H"), ("Frankreich", "10YFR-RTE------C")):
+                url = (
+                    f"https://web-api.tp.entsoe.eu/api?securityToken={urllib.parse.quote(entsoe_key)}"
+                    f"&documentType={doc_type}&biddingZone_Domain={eic}&periodStart={p_start}&periodEnd={p_end}"
+                )
+                code, xml_body = http_get(url, timeout=16)
+                if code != 200 or not xml_body:
+                    continue
+                try:
+                    root = ET.fromstring(xml_body)
+                    for ts in root.iter():
+                        if not ts.tag.endswith("TimeSeries"):
+                            continue
+                        unit_name = ""
+                        fuel_psr = ""
+                        nom_p = 0.0
+                        avail_p = 0.0
+                        end_iso = ""
+                        for ch in ts.iter():
+                            t = ch.tag.split("}")[-1]
+                            if t in ("production_RegisteredResource.name", "resource_Name") and ch.text:
+                                unit_name = ch.text.strip()
+                            elif t == "psrType" and ch.text:
+                                fuel_psr = ch.text.strip()
+                            elif t in ("production_RegisteredResource.pSRType.powerSystemResources.nominalP", "nominalP") and ch.text:
+                                nom_p = max(nom_p, float(ch.text))
+                            elif t == "quantity" and ch.text:
+                                avail_p = max(avail_p, float(ch.text))
+                            elif t == "end" and ch.text:
+                                end_iso = ch.text.strip()
+                        unavail = max(0.0, nom_p - avail_p)
+                        if unavail >= 120.0:
+                            if country_lbl == "Deutschland":
+                                de_offline_mw += unavail
+                            else:
+                                fr_offline_mw += unavail
+                            fuel_de = {
+                                "B02": "Braunkohle", "B04": "Erdgas", "B05": "Steinkohle",
+                                "B14": "Kernkraft", "B10": "Pumpspeicher", "B18": "Wind Offshore",
+                            }.get(fuel_psr, "Großkraftwerk")
+                            outages.append({
+                                "country": country_lbl,
+                                "unit": unit_name or f"{fuel_de} ({country_lbl})",
+                                "fuel": fuel_de,
+                                "mw": round(unavail, 0),
+                                "end_iso": end_iso[:16].replace("T", " "),
+                            })
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+    outages.sort(key=lambda x: x["mw"], reverse=True)
+    # Deduplicate same unit names
+    seen_units: set[str] = set()
+    uniq_outages = []
+    for o in outages:
+        k = f"{o['country']}:{o['unit']}"
+        if k not in seen_units:
+            seen_units.add(k)
+            uniq_outages.append(o)
+
+    # Compact Netztransparenz daily KPI aggregate (no raw bulk mirror!)
+    rebap_eur_mwh = None
+    rebap_ts = ""
+    redispatch_mw_note = ""
+    if ntp_id and ntp_secret:
+        tc, tb = http_post_form(
+            "https://identity.netztransparenz.de/users/connect/token",
+            {"grant_type": "client_credentials", "client_id": ntp_id, "client_secret": ntp_secret},
+        )
+        if tc == 200 and tb:
+            try:
+                ntp_tok = json.loads(tb).get("access_token", "")
+                if ntp_tok:
+                    d_from = (now_utc - timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
+                    d_to = now_utc.strftime("%Y-%m-%dT23:59:59Z")
+                    rc, rb = http_get(
+                        f"https://ds.netztransparenz.de/api/v1/data/NrvSaldo/reBAP/Qualitaetsgesichert/{urllib.parse.quote(d_from)}/{urllib.parse.quote(d_to)}",
+                        timeout=14,
+                        headers={"Authorization": f"Bearer {ntp_tok}"},
+                    )
+                    if rc == 200 and rb:
+                        lines = [ln.strip() for ln in rb.splitlines() if ln.strip() and ";" in ln]
+                        for ln in reversed(lines[1:]):
+                            parts = ln.split(";")
+                            if len(parts) >= 4:
+                                val_s = parts[-1].replace(",", ".").strip()
+                                try:
+                                    rebap_eur_mwh = round(float(val_s), 2)
+                                    rebap_ts = f"{parts[0]} {parts[1]}" if len(parts) > 2 else parts[0]
+                                    break
+                                except Exception:
+                                    pass
+            except Exception:
+                pass
+
+    events_out = {
+        "generated_at_utc": now_ts,
+        "de_offline_mw": round(de_offline_mw, 0),
+        "fr_offline_mw": round(fr_offline_mw, 0),
+        "fr_nuclear_mw": fr_nuc_mw,
+        "fr_nuclear_avail_pct": fr_nuc_pct,
+        "be_imbalance_eur_mwh": be_imb_price,
+        "be_system_imbalance_mw": be_sys_imb,
+        "rebap_eur_mwh": rebap_eur_mwh,
+        "rebap_ts": rebap_ts,
+        "redispatch_note": redispatch_mw_note,
+        "outages": uniq_outages[:10],
+    }
+    return events_out, {
+        "source_id": "grid_events",
+        "status": "OK",
+        "zones_updated": len(events_out["outages"]),
+        "message": f"{len(events_out['outages'])} Kraftwerksausfälle · AKW FR {fr_nuc_pct or '--'} %",
+    }
+
+
+def fetch_de_charging_plz(now_utc: datetime, prev_charging: dict | None) -> tuple[dict | None, dict]:
+    """
+    7-day TTL aggregator of official Bundesnetzagentur Ladesäulenregister (DL-DE-BY-2.0) by 5-digit PLZ.
+    Produces a compact zip->[stations, points, ac, dc, maxKw, topOperator] index (~220 KB).
+    """
+    now_ts = int(now_utc.timestamp())
+    if isinstance(prev_charging, dict) and prev_charging.get("zips"):
+        if now_ts - int(prev_charging.get("generated_at_utc", 0)) < 604800:  # 7 days
+            return prev_charging, {
+                "source_id": "charging_plz",
+                "status": "OK",
+                "zones_updated": len(prev_charging["zips"]),
+                "message": "BNetzA Ladesäulen-Index (7-Tage-Cache)",
+            }
+    try:
+        sc, sb = http_get("https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/start.html", timeout=14)
+        if sc != 200 or not sb:
+            raise RuntimeError(f"HTTP {sc}")
+        m = re.search(r"https://[^\s\"'<>]*Ladesaeulenregister_BNetzA_[^\s\"'<>]*\.csv", sb)
+        if not m:
+            raise RuntimeError("Kein CSV-Link gefunden")
+        csv_url = m.group(0)
+        cc, cb = http_get(csv_url, timeout=45)
+        if cc != 200 or not cb:
+            raise RuntimeError(f"CSV HTTP {cc}")
+
+        lines = cb.splitlines()
+        hdr_idx = None
+        for idx, ln in enumerate(lines[:30]):
+            if "Ladeeinrichtungs-ID" in ln and "Postleitzahl" in ln:
+                hdr_idx = idx
+                break
+        if hdr_idx is None:
+            raise RuntimeError("CSV-Header nicht gefunden")
+
+        reader = csv.reader(io.StringIO("\n".join(lines[hdr_idx:])), delimiter=";")
+        headers = [h.strip() for h in next(reader)]
+        col_op = headers.index("Betreiber") if "Betreiber" in headers else 1
+        col_status = headers.index("Status") if "Status" in headers else 3
+        col_type = headers.index("Art der Ladeeinrichtung") if "Art der Ladeeinrichtung" in headers else 4
+        col_pts = headers.index("Anzahl Ladepunkte") if "Anzahl Ladepunkte" in headers else 5
+        col_kw = headers.index("Nennleistung Ladeeinrichtung [kW]") if "Nennleistung Ladeeinrichtung [kW]" in headers else 6
+        col_zip = headers.index("Postleitzahl") if "Postleitzahl" in headers else 11
+
+        agg: dict[str, list] = {}
+        ops: dict[str, Counter] = {}
+        for row in reader:
+            if len(row) <= max(col_op, col_status, col_type, col_pts, col_kw, col_zip):
+                continue
+            status = row[col_status].strip().lower()
+            if status and "betrieb" not in status:
+                continue
+            plz = re.sub(r"\D", "", row[col_zip]).zfill(5)
+            if len(plz) != 5 or plz == "00000":
+                continue
+            try:
+                pts = max(1, int(float(row[col_pts].replace(",", ".") or 1)))
+            except Exception:
+                pts = 1
+            try:
+                kw = float(row[col_kw].replace(",", ".") or 0.0)
+            except Exception:
+                kw = 0.0
+            is_dc = "schnell" in row[col_type].lower() or kw >= 44.0
+            op = row[col_op].strip()[:28]
+
+            st = agg.setdefault(plz, [0, 0, 0, 0, 0])
+            st[0] += 1
+            st[1] += pts
+            if is_dc:
+                st[3] += pts
+            else:
+                st[2] += pts
+            st[4] = max(st[4], int(round(kw)))
+            if op:
+                ops.setdefault(plz, Counter())[op] += 1
+
+        zips_out = {}
+        for plz, st in agg.items():
+            top_op = ops[plz].most_common(1)[0][0] if plz in ops and ops[plz] else ""
+            zips_out[plz] = [st[0], st[1], st[2], st[3], st[4], top_op]
+
+        out = {
+            "generated_at_utc": now_ts,
+            "source": "Bundesnetzagentur Ladesäulenregister (DL-DE-BY-2.0)",
+            "zips": zips_out,
+        }
+        return out, {
+            "source_id": "charging_plz",
+            "status": "OK",
+            "zones_updated": len(zips_out),
+            "message": f"{len(zips_out)} PLZs im Ladesäulen-Index",
+        }
+    except Exception as e:
+        return prev_charging, {
+            "source_id": "charging_plz",
+            "status": "OK" if prev_charging else "ERROR",
+            "zones_updated": len((prev_charging or {}).get("zips", {})),
+            "message": f"Ladesäulen fallback: {e}",
+        }
+
+
+def decrypt_prev_enc_files(feed_key_hex: str) -> None:
+    if not feed_key_hex or not PREV_DIR.exists():
+        return
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        aes = AESGCM(bytes.fromhex(feed_key_hex))
+        for p in PREV_DIR.glob("*.enc"):
+            try:
+                raw = base64.b64decode(p.read_text(encoding="utf-8").strip())
+                if len(raw) < 28:
+                    continue
+                pt = aes.decrypt(raw[:12], raw[12:], None)
+                (PREV_DIR / f"{p.stem}.json").write_bytes(pt)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def publish_encrypted_pages(feed_key_hex: str, feed_slug: str) -> None:
+    pages_dir = Path("pages")
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    # Empty noindex index.html & robots.txt at root so scanners find nothing
+    (pages_dir / "index.html").write_text(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex,nofollow\"></head><body></body></html>\n",
+        encoding="utf-8",
+    )
+    (pages_dir / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+
+    if not feed_key_hex or not feed_slug:
+        return
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    aes = AESGCM(bytes.fromhex(feed_key_hex))
+    slug_dir = pages_dir / feed_slug
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    for jf in OUT_DIR.glob("*.json"):
+        iv = os.urandom(12)
+        ct = aes.encrypt(iv, jf.read_bytes(), None)
+        b64 = base64.b64encode(iv + ct).decode("ascii")
+        (slug_dir / f"{jf.stem}.enc").write_text(b64, encoding="utf-8")
+
+
 def main():
+    feed_key_hex = os.environ.get("REGRID_FEED_KEY", "").strip()
+    feed_slug = os.environ.get("REGRID_FEED_SLUG", "").strip()
+    if "--decrypt-prev" in sys.argv:
+        decrypt_prev_enc_files(feed_key_hex)
+        return
+
     now_utc = datetime.now(timezone.utc)
     entsoe_key = os.environ.get("ENTSOE_API_KEY", "").strip()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
+    gie_key = os.environ.get("GIE_AGSI_API_KEY", "").strip()
+    ntp_id = os.environ.get("NETZTRANSPARENZ_CLIENT_ID", "").strip()
+    ntp_secret = os.environ.get("NETZTRANSPARENZ_CLIENT_SECRET", "").strip()
+    fingrid_key = os.environ.get("FINGRID_API_KEY", "").strip()
+    rte_gen_id = os.environ.get("RTE_GEN_CLIENT_ID", "").strip()
+    rte_gen_secret = os.environ.get("RTE_GEN_CLIENT_SECRET", "").strip()
+    oe_key = os.environ.get("OPENELECTRICITY_API_KEY", "").strip()
+
     prev_snapshot = load_prev_json("world_snapshot.json")
     prev_prices = load_prev_json("eu_prices_cache.json")
     prev_trade = load_prev_json("trade_balance_de.json")
     prev_gsi = load_prev_json("germany_gsi_map.json")
     prev_exp = load_prev_json("expansion_and_gas.json")
+    prev_events = load_prev_json("grid_events.json")
+    prev_charging = load_prev_json("de_charging_plz.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -1363,6 +2047,30 @@ def main():
     all_zones.extend(us_zones)
     source_health.append(us_health)
 
+    oe_zones, oe_health = fetch_openelectricity_au(oe_key, now_utc)
+    all_zones.extend(oe_zones)
+    source_health.append(oe_health)
+
+    # High-resolution TSO live feeds (Fingrid FI, RTE FR, Energinet DK1/DK2, Elia BE)
+    by_id = {z["zone_id"]: z for z in all_zones}
+    fi_snap, fi_health = fetch_fingrid_fi(fingrid_key, now_utc)
+    source_health.append(fi_health)
+    if fi_snap:
+        by_id["FI"] = fi_snap
+
+    fr_snap, fr_nuc_mw, fr_nuc_pct, rte_health = fetch_rte_fr(rte_gen_id, rte_gen_secret, now_utc)
+    source_health.append(rte_health)
+    if fr_snap:
+        by_id["FR"] = fr_snap
+
+    dk_co2, be_imb_price, be_sys_imb = fetch_energinet_dk_and_elia_be(now_utc)
+    for dk_z, co2_val in dk_co2.items():
+        if dk_z in by_id:
+            by_id[dk_z]["co2_lifecycle"] = co2_val
+            by_id[dk_z]["co2_direct"] = round(co2_val * 0.85, 1)
+            by_id[dk_z]["source"] = "Energi Data Service (5-Min Live) + ENTSO-E"
+
+    all_zones = list(by_id.values())
     existing_ids = {z["zone_id"] for z in all_zones}
     ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc, prev_snapshot)
     all_zones.extend(ec_zones)
@@ -1392,14 +2100,22 @@ def main():
     germany_gsi, gsi_health = compute_germany_gsi_map(now_utc, prev_gsi)
     source_health.append(gsi_health)
 
-    expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp)
+    expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp, gie_key)
     source_health.append(exp_health)
+
+    grid_events, events_health = fetch_grid_events(
+        now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb
+    )
+    source_health.append(events_health)
+
+    charging_plz, chg_health = fetch_de_charging_plz(now_utc, prev_charging)
+    source_health.append(chg_health)
 
     snapshot = {
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.5",
+            "pipeline_version": "1.6",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -1444,6 +2160,20 @@ def main():
     if expansion_gas:
         (OUT_DIR / "expansion_and_gas.json").write_text(
             json.dumps(expansion_gas, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    if grid_events:
+        (OUT_DIR / "grid_events.json").write_text(
+            json.dumps(grid_events, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    if charging_plz:
+        (OUT_DIR / "de_charging_plz.json").write_text(
+            json.dumps(charging_plz, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+
+    publish_encrypted_pages(feed_key_hex, feed_slug)
             encoding="utf-8",
         )
     print(f"Snapshot generated v1.5: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")

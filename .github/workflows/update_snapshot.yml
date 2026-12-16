@@ -7,7 +7,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
 
 jobs:
   build-snapshot:
@@ -21,30 +27,52 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore previous daily caches from data branch
+      - name: Install cryptography for AES-256-GCM feed encryption
+        run: pip install --quiet cryptography
+
+      - name: Restore previous daily caches (encrypted Pages primary -> one-time legacy fallback)
+        env:
+          REGRID_FEED_KEY: ${{ secrets.REGRID_FEED_KEY }}
+          REGRID_FEED_SLUG: ${{ secrets.REGRID_FEED_SLUG }}
         run: |
           mkdir -p prev
-          for f in world_snapshot.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json expansion_and_gas.json; do
-            curl -sfL "https://raw.githubusercontent.com/${{ github.repository }}/data/$f" -o "prev/$f" || true
+          BASE="https://schmitzomat.github.io/regrid-data-pipeline/${REGRID_FEED_SLUG}"
+          for name in world_snapshot eu_prices_cache trade_balance_de germany_gsi_map expansion_and_gas grid_events de_charging_plz; do
+            curl -sfL "${BASE}/${name}.enc" -o "prev/${name}.enc" || true
+          done
+          python fetch_snapshot.py --decrypt-prev
+          # One-time migration fallback if Pages has not yet deployed
+          for name in world_snapshot eu_prices_cache trade_balance_de germany_gsi_map expansion_and_gas; do
+            if [ ! -f "prev/${name}.json" ]; then
+              curl -sfL "https://raw.githubusercontent.com/${{ github.repository }}/data/${name}.json" -o "prev/${name}.json" || true
+            fi
           done
 
-      - name: Fetch live electricity & weather snapshot
+      - name: Fetch live electricity & weather snapshot + encrypt feeds
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+          GIE_AGSI_API_KEY: ${{ secrets.GIE_AGSI_API_KEY }}
+          NETZTRANSPARENZ_CLIENT_ID: ${{ secrets.NETZTRANSPARENZ_CLIENT_ID }}
+          NETZTRANSPARENZ_CLIENT_SECRET: ${{ secrets.NETZTRANSPARENZ_CLIENT_SECRET }}
+          FINGRID_API_KEY: ${{ secrets.FINGRID_API_KEY }}
+          RTE_GEN_CLIENT_ID: ${{ secrets.RTE_GEN_CLIENT_ID }}
+          RTE_GEN_CLIENT_SECRET: ${{ secrets.RTE_GEN_CLIENT_SECRET }}
+          RTE_FC_CLIENT_ID: ${{ secrets.RTE_FC_CLIENT_ID }}
+          RTE_FC_CLIENT_SECRET: ${{ secrets.RTE_FC_CLIENT_SECRET }}
+          OPENELECTRICITY_API_KEY: ${{ secrets.OPENELECTRICITY_API_KEY }}
+          REGRID_FEED_KEY: ${{ secrets.REGRID_FEED_KEY }}
+          REGRID_FEED_SLUG: ${{ secrets.REGRID_FEED_SLUG }}
         run: python fetch_snapshot.py
 
-      - name: Publish compact JSON to orphan 'data' branch (keeps repo tiny forever)
-        run: |
-          git config user.name "ReGrid Bot"
-          git config user.email "bot@regrid.local"
-          git checkout --orphan data_tmp
-          git rm -rf . || true
-          for f in world_snapshot.json wind_solar_grid.json de_lu_detail.json us_detail.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json expansion_and_gas.json; do
-            if [ -f "out/$f" ]; then
-              cp "out/$f" "$f"
-              git add "$f"
-            fi
-          done
-          git commit -m "Snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git push -f origin HEAD:data
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload encrypted feed artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+
+      - name: Deploy encrypted feeds to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
