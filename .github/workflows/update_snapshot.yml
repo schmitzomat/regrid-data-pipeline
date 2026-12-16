@@ -1,0 +1,40 @@
+name: Update ReGrid World Snapshot
+
+on:
+  schedule:
+    # Runs every 30 minutes at odd minutes (:07 and :37) to avoid top-of-hour GitHub queues
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch live electricity & weather snapshot
+        env:
+          ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+        run: python fetch_snapshot.py
+
+      - name: Publish compact JSON to orphan 'data' branch (keeps repo tiny forever)
+        run: |
+          git config user.name "ReGrid Bot"
+          git config user.email "bot@regrid.local"
+          git checkout --orphan data_tmp
+          git rm -rf . || true
+          cp out/world_snapshot.json world_snapshot.json
+          cp out/wind_solar_grid.json wind_solar_grid.json
+          git add world_snapshot.json wind_solar_grid.json
+          git commit -m "Snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git push -f origin HEAD:data
