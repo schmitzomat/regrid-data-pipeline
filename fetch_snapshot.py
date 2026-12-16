@@ -158,22 +158,8 @@ def fetch_entsoe_europe(token: str, now_utc: datetime) -> tuple[list[dict], dict
         if not metrics:
             continue
 
-        # Also fetch current spot price (A44)
-        spot_val = None
-        p_url = (
-            f"https://web-api.tp.entsoe.eu/api?securityToken={urllib.parse.quote(token)}"
-            f"&documentType=A44&in_Domain={eic}&out_Domain={eic}&periodStart={p_start}&periodEnd={p_end}"
-        )
-        p_code, p_xml = http_get(p_url)
-        if p_code == 200 and p_xml:
-            try:
-                p_root = ET.fromstring(p_xml)
-                prices = [float(el.text) for el in p_root.iter() if el.tag.endswith("price.amount") and el.text]
-                if prices:
-                    spot_val = round(prices[-1], 2)
-            except Exception:
-                pass
-
+        # Note: ENTSO-E A44 day-ahead prices are intentionally omitted here to stay 100% inside
+        # ENTSO-E's CC BY 4.0 Open Data / Free Re-Use policy (generation mix A75 only).
         zones_out.append({
             "zone_id": zone_id,
             "name_de": name_de,
@@ -182,8 +168,8 @@ def fetch_entsoe_europe(token: str, now_utc: datetime) -> tuple[list[dict], dict
             "data_tier": "LIVE",
             "updated_utc": int(now_utc.timestamp()),
             **metrics,
-            "spot_eur_mwh": spot_val,
-            "source": "ENTSO-E Transparency",
+            "spot_eur_mwh": None,
+            "source": "ENTSO-E Transparency (CC BY 4.0)",
         })
         time.sleep(0.18)
 
@@ -278,11 +264,75 @@ def fetch_energy_charts_fallback(existing_ids: set[str], now_utc: datetime) -> t
     return out, {"source_id": "energy_charts", "status": "OK" if out else "IDLE", "zones_updated": len(out), "message": "Fallback aktiv" if out else "Nicht benötigt"}
 
 
+def fetch_us_eia_live(api_key: str, now_utc: datetime) -> tuple[list[dict], dict]:
+    """Fetches latest U.S. hourly generation mix via EIA Open Data API v2 (Public Domain)."""
+    if not api_key:
+        return [], {"source_id": "us_eia", "status": "SKIPPED", "zones_updated": 0, "message": "Kein EIA_API_KEY Secret gesetzt"}
+
+    url = (
+        f"https://api.eia.gov/v2/electricity/rto/fuel-type-data/data/"
+        f"?api_key={urllib.parse.quote(api_key)}"
+        "&frequency=hourly&data[0]=value&facets[respondent][]=US48"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=30"
+    )
+    code, body = http_get(url, timeout=22)
+    if code != 200 or not body:
+        return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+
+    try:
+        rows = json.loads(body).get("response", {}).get("data", [])
+        if not rows:
+            return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Keine US48-Zeilen"}
+
+        latest_period = rows[0].get("period")
+        eia_map = {
+            "SUN": "solar",
+            "WND": "wind_onshore",
+            "WAT": "hydro",
+            "NUC": "nuclear",
+            "NG": "gas",
+            "COL": "hard_coal",
+            "OIL": "oil",
+            "OTH": "other",
+        }
+        gen_mw: dict[str, float] = {}
+        for r in rows:
+            if r.get("period") != latest_period:
+                continue
+            ft = str(r.get("fueltype", "")).upper()
+            val = float(r.get("value") or 0.0)
+            if ft in eia_map and val > 0:
+                k = eia_map[ft]
+                gen_mw[k] = gen_mw.get(k, 0.0) + val
+
+        metrics = compute_mix_metrics(gen_mw)
+        if not metrics:
+            return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Mix leer"}
+
+        zone = {
+            "zone_id": "US",
+            "name_de": "USA (US48 Live)",
+            "country_code": "US",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "U.S. EIA Open Data (Public Domain)",
+        }
+        return [zone], {"source_id": "us_eia", "status": "OK", "zones_updated": 1, "message": f"US48 Live ({latest_period})"}
+    except Exception as e:
+        return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
 def fetch_open_meteo_wind_solar_grid(now_utc: datetime) -> tuple[list[dict], dict]:
-    """Fetches a compact 6x7 European wind vector & solar radiation grid via Open-Meteo (1 batch call)."""
-    lats = [38, 43, 48, 53, 58, 64]
-    lons = [-8, 0, 8, 16, 24, 32]
-    coords = [(la, lo) for la in lats for lo in lons]
+    """Fetches a richer European + global Open-Meteo wind vector & solar grid (CC BY 4.0)."""
+    eu_lats = [36, 40, 44, 48, 52, 56, 60, 64, 68]
+    eu_lons = [-10, -4, 2, 8, 14, 20, 26, 32]
+    coords = [(la, lo) for la in eu_lats for lo in eu_lons]
+    # Add coarse global sample points for World view overlays
+    for la in (-35, -10, 15, 40, 60):
+        for lo in (-120, -70, -20, 45, 90, 135):
+            coords.append((la, lo))
     lat_str = ",".join(str(c[0]) for c in coords)
     lon_str = ",".join(str(c[1]) for c in coords)
     url = (
@@ -425,6 +475,10 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
             for i in range(n):
                 if i < recent_cut and i % 4 != 0:
                     continue
+                lo_v = round(buckets["load"][i], 1)
+                rl_v = round(buckets["residual"][i], 1)
+                if rl_v <= 0.1 and lo_v > 0.0:
+                    rl_v = round(max(0.0, lo_v - buckets["solar"][i] - buckets["wind_on"][i] - buckets["wind_off"][i]), 1)
                 gen_out.append({
                     "ts": int(ts_arr[i]),
                     "so": round(buckets["solar"][i], 1),
@@ -439,8 +493,8 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
                     "oi": round(buckets["oil"][i], 1),
                     "st": round(buckets["storage"][i], 1),
                     "im": round(buckets["net_import"][i], 1),
-                    "lo": round(buckets["load"][i], 1),
-                    "rl": round(buckets["residual"][i], 1),
+                    "lo": lo_v,
+                    "rl": rl_v,
                     "rs": ren_share[i],
                 })
         except Exception:
@@ -469,21 +523,34 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
         except Exception:
             pass
 
-    # 4. DE Installed Capacity
+    # 4. DE Installed Capacity (pick latest ACTUAL year <= current year, NOT 2030/2035 targets!)
     c_code, c_body = http_get("https://api.energy-charts.info/installed_power?country=de&time_step=yearly")
     if c_code == 200 and c_body:
         try:
             cr = json.loads(c_body)
             years = cr.get("time", [])
             if years:
-                yr = int(str(years[-1])[:4])
+                cur_year = now_utc.year
+                target_idx = 0
+                target_yr = cur_year
+                for idx, y_raw in enumerate(years):
+                    try:
+                        y_int = int(str(y_raw)[:4])
+                        if y_int <= cur_year:
+                            target_idx = idx
+                            target_yr = y_int
+                    except Exception:
+                        pass
                 mapped: dict[str, float] = {}
                 for pt in cr.get("production_types", []):
                     nm = str(pt.get("name", "")).lower()
                     vals = pt.get("data", [])
-                    if not vals or vals[-1] is None:
+                    if target_idx >= len(vals) or vals[target_idx] is None:
                         continue
-                    mw = float(vals[-1]) * 1000.0
+                    v_gw = float(vals[target_idx])
+                    if v_gw <= 0.01:
+                        continue
+                    mw = v_gw * 1000.0
                     key = None
                     if "solar" in nm:
                         key = "solar"
@@ -491,20 +558,24 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
                         key = "wind_offshore"
                     elif "wind onshore" in nm or nm == "wind":
                         key = "wind_onshore"
-                    elif "hydro" in nm:
+                    elif "hydro" in nm and "pumped" not in nm:
                         key = "hydro"
                     elif "biomass" in nm:
                         key = "biomass"
+                    elif "nuclear" in nm:
+                        key = "nuclear"
                     elif "gas" in nm:
                         key = "gas"
                     elif "hard coal" in nm:
                         key = "hard_coal"
                     elif "lignite" in nm or "brown coal" in nm:
                         key = "lignite"
+                    elif "oil" in nm:
+                        key = "oil"
                     if key:
                         mapped[key] = mapped.get(key, 0.0) + mw
                 for k, v in mapped.items():
-                    installed_out.append({"year": yr, "key": k, "mw": round(v, 1)})
+                    installed_out.append({"year": target_yr, "key": k, "mw": round(v, 1)})
         except Exception:
             pass
 
@@ -554,6 +625,7 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
 def main():
     now_utc = datetime.now(timezone.utc)
     entsoe_key = os.environ.get("ENTSOE_API_KEY", "").strip()
+    eia_key = os.environ.get("EIA_API_KEY", "").strip()
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -565,6 +637,10 @@ def main():
     uk_zones, uk_health = fetch_uk_neso(now_utc)
     all_zones.extend(uk_zones)
     source_health.append(uk_health)
+
+    us_zones, us_health = fetch_us_eia_live(eia_key, now_utc)
+    all_zones.extend(us_zones)
+    source_health.append(us_health)
 
     existing_ids = {z["zone_id"] for z in all_zones}
     ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc)
