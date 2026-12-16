@@ -24,7 +24,7 @@ jobs:
       - name: Restore previous daily caches from data branch
         run: |
           mkdir -p prev
-          for f in world_snapshot.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json; do
+          for f in world_snapshot.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json expansion_and_gas.json; do
             curl -sfL "https://raw.githubusercontent.com/${{ github.repository }}/data/$f" -o "prev/$f" || true
           done
 
@@ -40,7 +40,7 @@ jobs:
           git config user.email "bot@regrid.local"
           git checkout --orphan data_tmp
           git rm -rf . || true
-          for f in world_snapshot.json wind_solar_grid.json de_lu_detail.json us_detail.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json; do
+          for f in world_snapshot.json wind_solar_grid.json de_lu_detail.json us_detail.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json expansion_and_gas.json; do
             if [ -f "out/$f" ]; then
               cp "out/$f" "$f"
               git add "$f"

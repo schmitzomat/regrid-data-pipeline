@@ -44,7 +44,7 @@ LIFECYCLE_CO2 = {
     "other": 420.0,
 }
 
-# ENTSO-E Area EIC codes for major European bidding zones
+# ENTSO-E Area EIC codes for major European bidding zones (strictly CC BY 4.0 generation A75!)
 ENTSOE_ZONES = {
     "DE-LU": ("10Y1001A1001A82H", "Deutschland / Luxemburg", "DE"),
     "AT": ("10YAT-APG------L", "Österreich", "AT"),
@@ -56,20 +56,32 @@ ENTSOE_ZONES = {
     "DK2": ("10YDK-2--------M", "Dänemark Ost (DK2)", "DK"),
     "NO1": ("10YNO-1--------2", "Norwegen Südost (Oslo)", "NO"),
     "NO2": ("10YNO-2--------T", "Norwegen Südwest", "NO"),
+    "NO3": ("10YNO-3--------J", "Norwegen Mitte", "NO"),
+    "NO4": ("10YNO-4--------9", "Norwegen Nord", "NO"),
+    "NO5": ("10Y1001A1001A48H", "Norwegen West (Bergen)", "NO"),
+    "SE1": ("10Y1001A1001A44P", "Schweden Nord (SE1)", "SE"),
+    "SE2": ("10Y1001A1001A45N", "Schweden Mitte (SE2)", "SE"),
     "SE3": ("10Y1001A1001A46L", "Schweden Stockholm (SE3)", "SE"),
     "SE4": ("10Y1001A1001A47J", "Schweden Süd (SE4)", "SE"),
     "FI": ("10YFI-1--------U", "Finnland", "FI"),
+    "IE": ("10YIE-1001A00010", "Irland", "IE"),
     "PL": ("10YPL-AREA-----S", "Polen", "PL"),
     "CZ": ("10YCZ-CEPS-----N", "Tschechien", "CZ"),
     "ES": ("10YES-REE------0", "Spanien", "ES"),
     "PT": ("10YPT-REN------W", "Portugal", "PT"),
     "IT-North": ("10Y1001A1001A73I", "Italien Nord", "IT"),
+    "IT-South": ("10Y1001A1001A788", "Italien Süd", "IT"),
     "GR": ("10YGR-HTSO-----Y", "Griechenland", "GR"),
     "RO": ("10YRO-TEL------P", "Rumänien", "RO"),
+    "BG": ("10YCA-BULGARIA-R", "Bulgarien", "BG"),
+    "RS": ("10YCS-SERBIATSOV", "Serbien", "RS"),
     "HU": ("10YHU-MAVIR----U", "Ungarn", "HU"),
     "SK": ("10YSK-SEPS-----K", "Slowakei", "SK"),
     "HR": ("10YHR-HEP------M", "Kroatien", "HR"),
     "SI": ("10YSI-ELES-----O", "Slowenien", "SI"),
+    "EE": ("10Y1001A1001A39I", "Estland", "EE"),
+    "LV": ("10YLV-1001A00074", "Lettland", "LV"),
+    "LT": ("10YLT-1001A0008Q", "Litauen", "LT"),
 }
 
 ENTSOE_PSR_MAP = {
@@ -170,6 +182,10 @@ def fetch_entsoe_europe(token: str, now_utc: datetime) -> tuple[list[dict], dict
             root = ET.fromstring(xml_body)
             for ts in root.iter():
                 if ts.tag.endswith("TimeSeries"):
+                    has_in = any(ch.tag.endswith("inBiddingZone_Domain.mRID") for ch in ts)
+                    has_out = any(ch.tag.endswith("outBiddingZone_Domain.mRID") for ch in ts)
+                    if has_out and not has_in:
+                        continue  # skip consumption-only series (e.g. pumped storage load)
                     psr = None
                     qty = None
                     for child in ts.iter():
@@ -406,24 +422,37 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
     if code != 200 or not body:
         return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
 
-    # 2. Optional hourly regional demand (load in MW) in 1 compact request
+    # 2. Regional demand (D), 24h demand forecast (DF) & total interchange (TI) in 1 compact request!
     demand_by_region_ts: dict[str, dict[int, float]] = {}
+    forecast_by_region: dict[str, list[list]] = {}
+    interchange_by_region_ts: dict[str, dict[int, float]] = {}
     dem_url = (
         f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
         f"?api_key={urllib.parse.quote(api_key)}"
         f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
-        f"&facets[type][]=D{resp_facets}"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=1000"
+        f"&facets[type][]=D&facets[type][]=DF&facets[type][]=TI{resp_facets}"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=3000"
     )
-    d_code, d_body = http_get(dem_url, timeout=22)
+    d_code, d_body = http_get(dem_url, timeout=24)
     if d_code == 200 and d_body:
         try:
+            now_s = int(now_utc.timestamp())
+            tmp_fc: dict[str, dict[int, float]] = {}
             for r in json.loads(d_body).get("response", {}).get("data", []):
                 rid = str(r.get("respondent", "")).upper()
+                tp = str(r.get("type", "")).upper()
                 ts = _parse_eia_period_utc(str(r.get("period", "")))
                 val = float(r.get("value") or 0.0)
-                if rid and ts and val > 0:
+                if not rid or not ts:
+                    continue
+                if tp == "D" and val > 0:
                     demand_by_region_ts.setdefault(rid, {})[ts] = val
+                elif tp == "TI":
+                    interchange_by_region_ts.setdefault(rid, {})[ts] = val
+                elif tp == "DF" and ts >= now_s - 3600 and val > 0:
+                    tmp_fc.setdefault(rid, {})[ts] = round(val, 1)
+            for rid, fdict in tmp_fc.items():
+                forecast_by_region[rid] = [[t, fdict[t]] for t in sorted(fdict.keys())[:24]]
         except Exception:
             pass
 
@@ -440,6 +469,7 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
             "NG": "gas",
             "COL": "hard_coal",
             "OIL": "oil",
+            "BAT": "battery",
             "OTH": "other",
         }
 
@@ -458,7 +488,10 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
                 latest_period_str = p_str
             slot = by_region.setdefault(rid, {}).setdefault(ts, {})
             k = eia_map[ft]
-            slot[k] = slot.get(k, 0.0) + max(0.0, val)
+            if k == "battery":
+                slot[k] = slot.get(k, 0.0) + val  # signed: + discharge, - charging
+            else:
+                slot[k] = slot.get(k, 0.0) + max(0.0, val)
 
         regions_out = []
         us48_world_zone = None
@@ -479,8 +512,9 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
                 gas = g.get("gas", 0.0)
                 hc = g.get("hard_coal", 0.0)
                 oil = g.get("oil", 0.0)
+                bat = g.get("battery", 0.0)
                 oth = g.get("other", 0.0)
-                tot_gen = sol + won + hyd + nuc + gas + hc + oil + oth
+                tot_gen = sol + won + hyd + nuc + gas + hc + oil + oth + max(0.0, bat)
                 if tot_gen <= 10.0:
                     continue
                 load_mw = demand_by_region_ts.get(rid, {}).get(ts, tot_gen)
@@ -495,12 +529,13 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
                     "gas": round(gas, 1),
                     "hc": round(hc, 1),
                     "oil": round(oil, 1),
+                    "bat": round(bat, 1),
                     "oth": round(oth, 1),
                     "load": round(load_mw, 1),
                     "res": round(res_mw, 1),
                     "ren": ren_pct,
                 })
-                latest_gen_dict = g
+                latest_gen_dict = {kk: vv for kk, vv in g.items() if kk != "battery"}
 
             if not gen_list:
                 continue
@@ -508,10 +543,17 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
             if not metrics:
                 continue
 
+            ti_map = interchange_by_region_ts.get(rid, {})
+            latest_ti = ti_map.get(sorted_ts[-1]) if ti_map else None
+            if latest_ti is None and ti_map:
+                latest_ti = ti_map[max(ti_map.keys())]
+
             regions_out.append({
                 "id": rid,
                 "name_de": name_de,
                 "updated_utc": sorted_ts[-1],
+                "net_interchange_mw": round(latest_ti, 1) if latest_ti is not None else None,
+                "demand_forecast_24h": forecast_by_region.get(rid, []),
                 **metrics,
                 "generation": gen_list,
             })
@@ -1203,6 +1245,91 @@ def compute_germany_gsi_map(now_utc: datetime, prev_gsi: dict | None) -> tuple[d
         return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
+def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[dict | None, dict]:
+    """
+    Fetches 1x/day German multi-year installed capacity growth (Solar, Wind, Battery) from Energy-Charts
+    (CC BY 4.0) + optional public German gas storage fill level.
+    """
+    now_ts = int(now_utc.timestamp())
+    if isinstance(prev_exp, dict) and prev_exp.get("years"):
+        if now_ts - int(prev_exp.get("generated_at_utc", 0)) < 43200:  # 12h TTL
+            return prev_exp, {
+                "source_id": "expansion_and_gas",
+                "status": "OK",
+                "zones_updated": len(prev_exp.get("years", [])),
+                "message": "Ausbau-Daten im Tages-Cache",
+            }
+
+    years_out: list[dict] = []
+    cur_year = now_utc.year
+    code, body = http_get("https://api.energy-charts.info/installed_power?country=de&time_step=yearly", timeout=20)
+    if code == 200 and body:
+        try:
+            cr = json.loads(body)
+            raw_years = cr.get("time", [])
+            pt_list = cr.get("production_types", [])
+            buckets_by_year: dict[int, dict[str, float]] = {}
+            for idx, y_raw in enumerate(raw_years):
+                try:
+                    y_int = int(str(y_raw)[:4])
+                except Exception:
+                    continue
+                if y_int < 2010 or y_int > cur_year:
+                    continue
+                row = buckets_by_year.setdefault(y_int, {
+                    "year": y_int, "solar_gw": 0.0, "wind_on_gw": 0.0, "wind_off_gw": 0.0, "battery_gw": 0.0
+                })
+                for pt in pt_list:
+                    nm = str(pt.get("name", "")).lower()
+                    vals = pt.get("data", [])
+                    if idx >= len(vals) or vals[idx] is None:
+                        continue
+                    v_gw = float(vals[idx])
+                    if v_gw <= 0:
+                        continue
+                    if "solar" in nm:
+                        row["solar_gw"] = round(row["solar_gw"] + v_gw, 2)
+                    elif "wind offshore" in nm:
+                        row["wind_off_gw"] = round(row["wind_off_gw"] + v_gw, 2)
+                    elif "wind onshore" in nm or nm == "wind":
+                        row["wind_on_gw"] = round(row["wind_on_gw"] + v_gw, 2)
+                    elif "battery" in nm and "capacity" not in nm:
+                        row["battery_gw"] = round(row["battery_gw"] + v_gw, 2)
+            years_out = [buckets_by_year[y] for y in sorted(buckets_by_year.keys())]
+        except Exception:
+            pass
+
+    if not years_out and isinstance(prev_exp, dict):
+        years_out = prev_exp.get("years", [])
+
+    # Optional German gas storage fill level from public open data (graceful null if unavailable)
+    gas_info = (prev_exp or {}).get("gas_storage") if isinstance(prev_exp, dict) else None
+    try:
+        g_code, g_body = http_get("https://agsi.gie.eu/api?country=de&size=2", timeout=10)
+        if g_code == 200 and g_body:
+            gd = json.loads(g_body).get("data", [])
+            if gd and gd[0].get("full") is not None:
+                gas_info = {
+                    "fill_pct": round(float(gd[0]["full"]), 1),
+                    "gas_day": str(gd[0].get("gasDayStart", "")),
+                    "trend_pct": round(float(gd[0].get("trend") or 0.0), 2),
+                }
+    except Exception:
+        pass
+
+    out = {
+        "generated_at_utc": now_ts,
+        "years": years_out,
+        "gas_storage": gas_info,
+    }
+    return out, {
+        "source_id": "expansion_and_gas",
+        "status": "OK" if years_out else "PARTIAL",
+        "zones_updated": len(years_out),
+        "message": f"{len(years_out)} Ausbau-Jahre DE (2010–{cur_year})",
+    }
+
+
 def main():
     now_utc = datetime.now(timezone.utc)
     entsoe_key = os.environ.get("ENTSOE_API_KEY", "").strip()
@@ -1211,6 +1338,7 @@ def main():
     prev_prices = load_prev_json("eu_prices_cache.json")
     prev_trade = load_prev_json("trade_balance_de.json")
     prev_gsi = load_prev_json("germany_gsi_map.json")
+    prev_exp = load_prev_json("expansion_and_gas.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -1256,11 +1384,14 @@ def main():
     germany_gsi, gsi_health = compute_germany_gsi_map(now_utc, prev_gsi)
     source_health.append(gsi_health)
 
+    expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp)
+    source_health.append(exp_health)
+
     snapshot = {
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.4",
+            "pipeline_version": "1.5",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -1302,7 +1433,12 @@ def main():
             json.dumps(us_detail, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
-    print(f"Snapshot generated v1.4: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    if expansion_gas:
+        (OUT_DIR / "expansion_and_gas.json").write_text(
+            json.dumps(expansion_gas, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    print(f"Snapshot generated v1.5: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
