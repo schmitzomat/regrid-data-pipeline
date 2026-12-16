@@ -2146,7 +2146,7 @@ def fetch_taiwan_live(now_utc: datetime, prev_tw_detail: dict | None = None) -> 
     if code != 200 or not body:
         return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
     try:
-        root = json.loads(body)
+        root = json.loads(body.lstrip("\ufeff"))
         rows = root.get("aaData", [])
         gen_mw: dict[str, float] = {}
         bat_mw = 0.0
@@ -2233,86 +2233,162 @@ _EN_MONTHS = (None, "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep
 
 
 def fetch_ireland_eirgrid(now_utc: datetime, prev_ie_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
-    """Fetches keyless live & 24h fuel mix for Ireland from EirGrid Smart Grid Dashboard."""
+    """Fetches keyless live & 24h fuel mix for Ireland (EirGrid Smart Grid -> Energy-Charts IE fallback)."""
     d_from = now_utc - timedelta(hours=24)
     f_str = f"{d_from.day:02d}-{_EN_MONTHS[d_from.month]}-{d_from.year}+00:00"
     t_str = f"{now_utc.day:02d}-{_EN_MONTHS[now_utc.month]}-{now_utc.year}+23:59"
     url = f"https://www.smartgriddashboard.com/DashboardService.svc/data?area=fuelmix&region=ALL&datefrom={f_str}&dateto={t_str}"
-    code, body = http_get(url, timeout=16)
-    if code != 200 or not body:
-        return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
-    try:
-        rows = json.loads(body).get("Rows", [])
-        by_ts: dict[int, dict[str, float]] = {}
-        ie_tz = ZoneInfo("Europe/Dublin")
-        for r in rows:
-            t_raw = str(r.get("EffectiveTime", "")).strip()
-            fn = str(r.get("FieldName", "")).strip().upper()
-            val = r.get("Value")
-            if not t_raw or val is None:
-                continue
-            try:
-                dt = datetime.strptime(t_raw[:19], "%d-%b-%Y %H:%M:%S").replace(tzinfo=ie_tz)
-                ts_s = int(dt.astimezone(timezone.utc).timestamp())
-            except Exception:
+    code, body = http_get(
+        url,
+        timeout=16,
+        headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.smartgriddashboard.com/",
+        },
+    )
+    if code == 200 and body:
+        try:
+            rows = json.loads(body.lstrip("\ufeff")).get("Rows", [])
+            by_ts: dict[int, dict[str, float]] = {}
+            ie_tz = ZoneInfo("Europe/Dublin")
+            for r in rows:
+                t_raw = str(r.get("EffectiveTime", "")).strip()
+                fn = str(r.get("FieldName", "")).strip().upper()
+                val = r.get("Value")
+                if not t_raw or val is None:
+                    continue
                 try:
-                    dt = datetime.strptime(t_raw[:16], "%d-%b-%Y %H:%M").replace(tzinfo=ie_tz)
+                    dt = datetime.strptime(t_raw[:19], "%d-%b-%Y %H:%M:%S").replace(tzinfo=ie_tz)
                     ts_s = int(dt.astimezone(timezone.utc).timestamp())
                 except Exception:
-                    continue
-            mw = float(val)
-            slot_g = by_ts.setdefault(ts_s, {})
-            if "COAL" in fn:
-                slot_g["hard_coal"] = slot_g.get("hard_coal", 0.0) + max(0.0, mw)
-            elif "GAS" in fn:
-                slot_g["gas"] = slot_g.get("gas", 0.0) + max(0.0, mw)
-            elif "WIND" in fn or "RENEW" in fn:
-                slot_g["wind_onshore"] = slot_g.get("wind_onshore", 0.0) + max(0.0, mw)
-            elif "SOLAR" in fn:
-                slot_g["solar"] = slot_g.get("solar", 0.0) + max(0.0, mw)
-            elif "HYDRO" in fn:
-                slot_g["hydro"] = slot_g.get("hydro", 0.0) + max(0.0, mw)
-            elif "NET_IMPORT" in fn:
-                slot_g["net_import"] = mw
-            elif "OTHER" in fn or "PEAT" in fn or "OIL" in fn:
-                slot_g["oil"] = slot_g.get("oil", 0.0) + max(0.0, mw)
+                    try:
+                        dt = datetime.strptime(t_raw[:16], "%d-%b-%Y %H:%M").replace(tzinfo=ie_tz)
+                        ts_s = int(dt.astimezone(timezone.utc).timestamp())
+                    except Exception:
+                        continue
+                mw = float(val)
+                slot_g = by_ts.setdefault(ts_s, {})
+                if "COAL" in fn:
+                    slot_g["hard_coal"] = slot_g.get("hard_coal", 0.0) + max(0.0, mw)
+                elif "GAS" in fn:
+                    slot_g["gas"] = slot_g.get("gas", 0.0) + max(0.0, mw)
+                elif "WIND" in fn or "RENEW" in fn:
+                    slot_g["wind_onshore"] = slot_g.get("wind_onshore", 0.0) + max(0.0, mw)
+                elif "SOLAR" in fn:
+                    slot_g["solar"] = slot_g.get("solar", 0.0) + max(0.0, mw)
+                elif "HYDRO" in fn:
+                    slot_g["hydro"] = slot_g.get("hydro", 0.0) + max(0.0, mw)
+                elif "NET_IMPORT" in fn:
+                    slot_g["net_import"] = mw
+                elif "OTHER" in fn or "PEAT" in fn or "OIL" in fn:
+                    slot_g["oil"] = slot_g.get("oil", 0.0) + max(0.0, mw)
 
-        slots = []
-        latest_g: dict[str, float] = {}
-        for ts_s in sorted(by_ts.keys())[-96:]:
-            g = by_ts[ts_s]
-            sl = _build_mw_slot(ts_s, g)
-            if sl:
-                slots.append(sl)
-                latest_g = {kk: vv for kk, vv in g.items() if kk != "net_import"}
-        metrics = compute_mix_metrics(latest_g)
-        if not metrics or not slots:
-            return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": "IE Mix leer"}
+            slots = []
+            latest_g: dict[str, float] = {}
+            for ts_s in sorted(by_ts.keys())[-96:]:
+                g = by_ts[ts_s]
+                sl = _build_mw_slot(ts_s, g)
+                if sl:
+                    slots.append(sl)
+                    latest_g = {kk: vv for kk, vv in g.items() if kk != "net_import"}
+            metrics = compute_mix_metrics(latest_g)
+            if metrics and slots:
+                ie_snap = {
+                    "zone_id": "IE",
+                    "name_de": "Irland",
+                    "country_code": "IE",
+                    "region": "EUROPE",
+                    "data_tier": "LIVE",
+                    "updated_utc": int(now_utc.timestamp()),
+                    **metrics,
+                    "source": "EirGrid Smart Grid Dashboard",
+                }
+                ie_detail = {
+                    "source": "EirGrid Smart Grid Dashboard",
+                    "unit_is_percent": False,
+                    "regions": [{
+                        "id": "IE",
+                        "name_de": "Irland (EirGrid)",
+                        "updated_utc": slots[-1]["ts"],
+                        **metrics,
+                        "generation": slots,
+                    }],
+                }
+                return ie_snap, ie_detail, {"source_id": "eirgrid_ie", "status": "OK", "zones_updated": 1, "message": f"Irland Live ({len(slots)} Slots)"}
+        except Exception:
+            pass
 
-        ie_snap = {
-            "zone_id": "IE",
-            "name_de": "Irland",
-            "country_code": "IE",
-            "region": "EUROPE",
-            "data_tier": "LIVE",
-            "updated_utc": int(now_utc.timestamp()),
-            **metrics,
-            "source": "EirGrid Smart Grid Dashboard",
-        }
-        ie_detail = {
-            "source": "EirGrid Smart Grid Dashboard",
-            "unit_is_percent": False,
-            "regions": [{
-                "id": "IE",
-                "name_de": "Irland (EirGrid)",
-                "updated_utc": slots[-1]["ts"],
-                **metrics,
-                "generation": slots,
-            }],
-        }
-        return ie_snap, ie_detail, {"source_id": "eirgrid_ie", "status": "OK", "zones_updated": 1, "message": f"Irland Live ({len(slots)} Slots)"}
-    except Exception as e:
-        return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+    # Fallback: Energy-Charts public_power?country=ie (CC BY 4.0) so IE always has 24h detail slots!
+    s_iso = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    e_iso = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+    ec_code, ec_body = http_get(f"https://api.energy-charts.info/public_power?country=ie&start={s_iso}&end={e_iso}", timeout=16)
+    if ec_code == 200 and ec_body:
+        try:
+            gr = json.loads(ec_body)
+            ts_arr = gr.get("unix_seconds", [])
+            n = len(ts_arr)
+            if n > 0:
+                per_ts: list[dict[str, float]] = [{} for _ in range(n)]
+                for pt in gr.get("production_types", []):
+                    nm = str(pt.get("name", "")).lower()
+                    vals = pt.get("data", [])
+                    target = None
+                    if "solar" in nm:
+                        target = "solar"
+                    elif "wind" in nm:
+                        target = "wind_onshore"
+                    elif "hydro" in nm and "pumped" not in nm:
+                        target = "hydro"
+                    elif "biomass" in nm:
+                        target = "biomass"
+                    elif "gas" in nm:
+                        target = "gas"
+                    elif "coal" in nm:
+                        target = "hard_coal"
+                    elif "oil" in nm:
+                        target = "oil"
+                    elif "load" == nm:
+                        target = "load"
+                    if not target:
+                        continue
+                    for i in range(min(n, len(vals))):
+                        if vals[i] is not None:
+                            per_ts[i][target] = per_ts[i].get(target, 0.0) + max(0.0, float(vals[i]))
+                slots = []
+                latest_g = {}
+                for i in range(max(0, n - 96), n):
+                    sl = _build_mw_slot(int(ts_arr[i]), per_ts[i])
+                    if sl:
+                        slots.append(sl)
+                        latest_g = {kk: vv for kk, vv in per_ts[i].items() if kk != "load"}
+                metrics = compute_mix_metrics(latest_g)
+                if metrics and slots:
+                    ie_snap = {
+                        "zone_id": "IE",
+                        "name_de": "Irland",
+                        "country_code": "IE",
+                        "region": "EUROPE",
+                        "data_tier": "LIVE",
+                        "updated_utc": int(now_utc.timestamp()),
+                        **metrics,
+                        "source": "Energy-Charts Mix (CC BY 4.0)",
+                    }
+                    ie_detail = {
+                        "source": "Energy-Charts (Irland · CC BY 4.0)",
+                        "unit_is_percent": False,
+                        "regions": [{
+                            "id": "IE",
+                            "name_de": "Irland",
+                            "updated_utc": slots[-1]["ts"],
+                            **metrics,
+                            "generation": slots,
+                        }],
+                    }
+                    return ie_snap, ie_detail, {"source_id": "eirgrid_ie", "status": "OK", "zones_updated": 1, "message": f"Irland Energy-Charts ({len(slots)} Slots)"}
+        except Exception:
+            pass
+    return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR" if not prev_ie_detail else "PARTIAL", "zones_updated": 0, "message": f"EirGrid HTTP {code}"}
 
 
 def fetch_spain_ree_fallback(now_utc: datetime) -> dict | None:
