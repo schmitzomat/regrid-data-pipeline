@@ -36,6 +36,9 @@ jobs:
           cp out/world_snapshot.json world_snapshot.json
           cp out/wind_solar_grid.json wind_solar_grid.json
           if [ -f out/de_lu_detail.json ]; then cp out/de_lu_detail.json de_lu_detail.json; fi
-          git add world_snapshot.json wind_solar_grid.json de_lu_detail.json || git add world_snapshot.json wind_solar_grid.json
+          if [ -f out/us_detail.json ]; then cp out/us_detail.json us_detail.json; fi
+          git add world_snapshot.json wind_solar_grid.json
+          if [ -f de_lu_detail.json ]; then git add de_lu_detail.json; fi
+          if [ -f us_detail.json ]; then git add us_detail.json; fi
           git commit -m "Snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push -f origin HEAD:data

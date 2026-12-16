@@ -264,27 +264,88 @@ def fetch_energy_charts_fallback(existing_ids: set[str], now_utc: datetime) -> t
     return out, {"source_id": "energy_charts", "status": "OK" if out else "IDLE", "zones_updated": len(out), "message": "Fallback aktiv" if out else "Nicht benötigt"}
 
 
-def fetch_us_eia_live(api_key: str, now_utc: datetime) -> tuple[list[dict], dict]:
-    """Fetches latest U.S. hourly generation mix via EIA Open Data API v2 (Public Domain)."""
-    if not api_key:
-        return [], {"source_id": "us_eia", "status": "SKIPPED", "zones_updated": 0, "message": "Kein EIA_API_KEY Secret gesetzt"}
+US_EIA_REGIONS = [
+    ("US48", "USA Gesamt (US48)"),
+    ("CAL", "Kalifornien (CAL)"),
+    ("TEX", "Texas (ERCOT)"),
+    ("NY", "New York (NYISO)"),
+    ("FLA", "Florida (FLA)"),
+    ("MIDA", "Mid-Atlantic (PJM)"),
+    ("MIDW", "Midwest (MISO)"),
+    ("CENT", "Central / Wind (SPP)"),
+    ("NW", "Northwest / Wasser (NW)"),
+    ("SW", "Southwest / Solar (SW)"),
+    ("NE", "Neuengland (ISO-NE)"),
+    ("CAR", "Carolinas (CAR)"),
+    ("SE", "Southeast (SE)"),
+    ("TEN", "Tennessee (TVA)"),
+]
 
-    url = (
+
+def _parse_eia_period_utc(period_str: str) -> int | None:
+    """Parses EIA hourly period like '2026-12-16T12' into UTC epoch seconds."""
+    if not period_str:
+        return None
+    try:
+        clean = period_str.strip()
+        if len(clean) == 13 and "T" in clean:
+            clean += ":00:00"
+        dt = datetime.fromisoformat(clean).replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[dict], dict | None, dict]:
+    """
+    Fetches live U.S. hourly generation mix & demand for US48 + 13 major U.S. grid regions
+    via EIA Open Data API v2 (Public Domain) in just 2 compact API calls!
+    Returns (world_snapshot_zones, us_detail_payload, health_dict).
+    """
+    if not api_key:
+        return [], None, {"source_id": "us_eia", "status": "SKIPPED", "zones_updated": 0, "message": "Kein EIA_API_KEY Secret gesetzt"}
+
+    start_param = (now_utc - timedelta(hours=38)).strftime("%Y-%m-%dT%H")
+    resp_facets = "".join(f"&facets[respondent][]={rid}" for rid, _ in US_EIA_REGIONS)
+
+    # 1. Hourly fuel-type generation across US48 + 13 regions (single request, <= 5000 rows)
+    fuel_url = (
         f"https://api.eia.gov/v2/electricity/rto/fuel-type-data/data/"
         f"?api_key={urllib.parse.quote(api_key)}"
-        "&frequency=hourly&data[0]=value&facets[respondent][]=US48"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=30"
+        f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
+        f"{resp_facets}"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=5000"
     )
-    code, body = http_get(url, timeout=22)
+    code, body = http_get(fuel_url, timeout=28)
     if code != 200 or not body:
-        return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+        return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+
+    # 2. Optional hourly regional demand (load in MW) in 1 compact request
+    demand_by_region_ts: dict[str, dict[int, float]] = {}
+    dem_url = (
+        f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
+        f"?api_key={urllib.parse.quote(api_key)}"
+        f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
+        f"&facets[type][]=D{resp_facets}"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=1000"
+    )
+    d_code, d_body = http_get(dem_url, timeout=22)
+    if d_code == 200 and d_body:
+        try:
+            for r in json.loads(d_body).get("response", {}).get("data", []):
+                rid = str(r.get("respondent", "")).upper()
+                ts = _parse_eia_period_utc(str(r.get("period", "")))
+                val = float(r.get("value") or 0.0)
+                if rid and ts and val > 0:
+                    demand_by_region_ts.setdefault(rid, {})[ts] = val
+        except Exception:
+            pass
 
     try:
         rows = json.loads(body).get("response", {}).get("data", [])
         if not rows:
-            return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Keine US48-Zeilen"}
+            return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Keine EIA-Zeilen"}
 
-        latest_period = rows[0].get("period")
         eia_map = {
             "SUN": "solar",
             "WND": "wind_onshore",
@@ -295,33 +356,108 @@ def fetch_us_eia_live(api_key: str, now_utc: datetime) -> tuple[list[dict], dict
             "OIL": "oil",
             "OTH": "other",
         }
-        gen_mw: dict[str, float] = {}
+
+        # Group by region -> timestamp -> fuel buckets
+        by_region: dict[str, dict[int, dict[str, float]]] = {}
+        latest_period_str = ""
         for r in rows:
-            if r.get("period") != latest_period:
-                continue
+            rid = str(r.get("respondent", "")).upper()
+            p_str = str(r.get("period", ""))
+            ts = _parse_eia_period_utc(p_str)
             ft = str(r.get("fueltype", "")).upper()
             val = float(r.get("value") or 0.0)
-            if ft in eia_map and val > 0:
-                k = eia_map[ft]
-                gen_mw[k] = gen_mw.get(k, 0.0) + val
+            if not rid or not ts or ft not in eia_map:
+                continue
+            if rid == "US48" and not latest_period_str:
+                latest_period_str = p_str
+            slot = by_region.setdefault(rid, {}).setdefault(ts, {})
+            k = eia_map[ft]
+            slot[k] = slot.get(k, 0.0) + max(0.0, val)
 
-        metrics = compute_mix_metrics(gen_mw)
-        if not metrics:
-            return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Mix leer"}
+        regions_out = []
+        us48_world_zone = None
 
-        zone = {
-            "zone_id": "US",
-            "name_de": "USA (US48 Live)",
-            "country_code": "US",
-            "region": "GLOBAL",
-            "data_tier": "LIVE",
-            "updated_utc": int(now_utc.timestamp()),
-            **metrics,
-            "source": "U.S. EIA Open Data (Public Domain)",
+        for rid, name_de in US_EIA_REGIONS:
+            ts_map = by_region.get(rid, {})
+            if not ts_map:
+                continue
+            sorted_ts = sorted(ts_map.keys())[-36:]
+            gen_list = []
+            latest_gen_dict: dict[str, float] = {}
+            for ts in sorted_ts:
+                g = ts_map[ts]
+                sol = g.get("solar", 0.0)
+                won = g.get("wind_onshore", 0.0)
+                hyd = g.get("hydro", 0.0)
+                nuc = g.get("nuclear", 0.0)
+                gas = g.get("gas", 0.0)
+                hc = g.get("hard_coal", 0.0)
+                oil = g.get("oil", 0.0)
+                oth = g.get("other", 0.0)
+                tot_gen = sol + won + hyd + nuc + gas + hc + oil + oth
+                if tot_gen <= 10.0:
+                    continue
+                load_mw = demand_by_region_ts.get(rid, {}).get(ts, tot_gen)
+                res_mw = max(0.0, load_mw - sol - won)
+                ren_pct = round(((sol + won + hyd) / tot_gen) * 100.0, 1)
+                gen_list.append({
+                    "ts": ts,
+                    "sol": round(sol, 1),
+                    "won": round(won, 1),
+                    "hyd": round(hyd, 1),
+                    "nuc": round(nuc, 1),
+                    "gas": round(gas, 1),
+                    "hc": round(hc, 1),
+                    "oil": round(oil, 1),
+                    "oth": round(oth, 1),
+                    "load": round(load_mw, 1),
+                    "res": round(res_mw, 1),
+                    "ren": ren_pct,
+                })
+                latest_gen_dict = g
+
+            if not gen_list:
+                continue
+            metrics = compute_mix_metrics(latest_gen_dict)
+            if not metrics:
+                continue
+
+            regions_out.append({
+                "id": rid,
+                "name_de": name_de,
+                "updated_utc": sorted_ts[-1],
+                **metrics,
+                "generation": gen_list,
+            })
+
+            if rid == "US48":
+                us48_world_zone = {
+                    "zone_id": "US",
+                    "name_de": "USA (US48 Live)",
+                    "country_code": "US",
+                    "region": "GLOBAL",
+                    "data_tier": "LIVE",
+                    "updated_utc": int(now_utc.timestamp()),
+                    **metrics,
+                    "source": "U.S. EIA Open Data (Public Domain)",
+                }
+
+        if not us48_world_zone:
+            return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "US48 Mix leer"}
+
+        us_detail = {
+            "generated_at_utc": int(now_utc.timestamp()),
+            "source": "U.S. EIA Open Data API v2 (Public Domain)",
+            "regions": regions_out,
         }
-        return [zone], {"source_id": "us_eia", "status": "OK", "zones_updated": 1, "message": f"US48 Live ({latest_period})"}
+        return [us48_world_zone], us_detail, {
+            "source_id": "us_eia",
+            "status": "OK",
+            "zones_updated": len(regions_out),
+            "message": f"US48 + {max(0, len(regions_out) - 1)} US-Regionen Live ({latest_period_str})",
+        }
     except Exception as e:
-        return [], {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+        return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
 def fetch_open_meteo_wind_solar_grid(now_utc: datetime) -> tuple[list[dict], dict]:
@@ -638,7 +774,7 @@ def main():
     all_zones.extend(uk_zones)
     source_health.append(uk_health)
 
-    us_zones, us_health = fetch_us_eia_live(eia_key, now_utc)
+    us_zones, us_detail, us_health = fetch_us_eia_live_and_detail(eia_key, now_utc)
     all_zones.extend(us_zones)
     source_health.append(us_health)
 
@@ -657,7 +793,7 @@ def main():
         "meta": {
             "generated_at_utc": int(now_utc.timestamp()),
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.1",
+            "pipeline_version": "1.2",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -681,7 +817,12 @@ def main():
             json.dumps(de_detail, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
-    print(f"Snapshot generated: {len(all_zones)} live zones, {len(grid_points)} grid points, de_detail={'OK' if de_detail else 'NONE'}.")
+    if us_detail:
+        (OUT_DIR / "us_detail.json").write_text(
+            json.dumps(us_detail, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    print(f"Snapshot generated: {len(all_zones)} live zones, {len(grid_points)} grid points, de_detail={'OK' if de_detail else 'NONE'}, us_regions={len(us_detail['regions']) if us_detail else 0}.")
 
 
 if __name__ == "__main__":
