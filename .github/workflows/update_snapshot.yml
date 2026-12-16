@@ -21,6 +21,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore previous daily caches from data branch
+        run: |
+          mkdir -p prev
+          for f in world_snapshot.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json; do
+            curl -sfL "https://raw.githubusercontent.com/${{ github.repository }}/data/$f" -o "prev/$f" || true
+          done
+
       - name: Fetch live electricity & weather snapshot
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
@@ -33,12 +40,11 @@ jobs:
           git config user.email "bot@regrid.local"
           git checkout --orphan data_tmp
           git rm -rf . || true
-          cp out/world_snapshot.json world_snapshot.json
-          cp out/wind_solar_grid.json wind_solar_grid.json
-          if [ -f out/de_lu_detail.json ]; then cp out/de_lu_detail.json de_lu_detail.json; fi
-          if [ -f out/us_detail.json ]; then cp out/us_detail.json us_detail.json; fi
-          git add world_snapshot.json wind_solar_grid.json
-          if [ -f de_lu_detail.json ]; then git add de_lu_detail.json; fi
-          if [ -f us_detail.json ]; then git add us_detail.json; fi
+          for f in world_snapshot.json wind_solar_grid.json de_lu_detail.json us_detail.json eu_prices_cache.json trade_balance_de.json germany_gsi_map.json; do
+            if [ -f "out/$f" ]; then
+              cp "out/$f" "$f"
+              git add "$f"
+            fi
+          done
           git commit -m "Snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push -f origin HEAD:data

@@ -25,6 +25,7 @@ from pathlib import Path
 
 OUT_DIR = Path("out")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+PREV_DIR = Path("prev")
 
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
@@ -98,6 +99,31 @@ def http_get(url: str, timeout: int = 18) -> tuple[int, str]:
         return -1, ""
 
 
+def dominant_source_from_mix(gen_mw: dict[str, float]) -> str | None:
+    grouped = {
+        "solar": max(0.0, gen_mw.get("solar", 0.0)),
+        "wind": max(0.0, gen_mw.get("wind_onshore", 0.0)) + max(0.0, gen_mw.get("wind_offshore", 0.0)),
+        "hydro": max(0.0, gen_mw.get("hydro", 0.0)),
+        "nuclear": max(0.0, gen_mw.get("nuclear", 0.0)),
+        "gas": max(0.0, gen_mw.get("gas", 0.0)),
+        "coal": max(0.0, gen_mw.get("hard_coal", 0.0)) + max(0.0, gen_mw.get("lignite", 0.0)),
+        "biomass": max(0.0, gen_mw.get("biomass", 0.0)),
+        "oil": max(0.0, gen_mw.get("oil", 0.0)),
+    }
+    best_k, best_v = max(grouped.items(), key=lambda kv: kv[1])
+    return best_k if best_v > 10.0 else None
+
+
+def load_prev_json(filename: str) -> dict | None:
+    p = PREV_DIR / filename
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
 def compute_mix_metrics(gen_mw: dict[str, float]) -> dict:
     total = sum(max(0.0, v) for v in gen_mw.values())
     if total <= 0.1:
@@ -109,12 +135,16 @@ def compute_mix_metrics(gen_mw: dict[str, float]) -> dict:
     cf = ren + max(0.0, gen_mw.get("nuclear", 0.0))
     co2_life = sum(max(0.0, v) * LIFECYCLE_CO2.get(k, 400.0) for k, v in gen_mw.items()) / total
     co2_direct = co2_life * 0.86
-    return {
+    out = {
         "co2_lifecycle": round(co2_life, 1),
         "co2_direct": round(co2_direct, 1),
         "ren_pct": round((ren / total) * 100.0, 1),
         "carbon_free_pct": round((cf / total) * 100.0, 1),
     }
+    dom = dominant_source_from_mix(gen_mw)
+    if dom:
+        out["dominant_source"] = dom
+    return out
 
 
 def fetch_entsoe_europe(token: str, now_utc: datetime) -> tuple[list[dict], dict]:
@@ -197,6 +227,20 @@ def fetch_uk_neso(now_utc: datetime) -> tuple[list[dict], dict]:
             by_fuel = {m["fuel"]: float(m["perc"]) for m in mix}
             ren_pct = round(by_fuel.get("wind", 0) + by_fuel.get("solar", 0) + by_fuel.get("hydro", 0) + by_fuel.get("biomass", 0), 1)
             cf_pct = round(ren_pct + by_fuel.get("nuclear", 0), 1)
+            dom_uk = max(
+                {
+                    "wind": by_fuel.get("wind", 0.0),
+                    "solar": by_fuel.get("solar", 0.0),
+                    "hydro": by_fuel.get("hydro", 0.0),
+                    "biomass": by_fuel.get("biomass", 0.0),
+                    "nuclear": by_fuel.get("nuclear", 0.0),
+                    "gas": by_fuel.get("gas", 0.0),
+                    "coal": by_fuel.get("coal", 0.0),
+                }.items(),
+                key=lambda kv: kv[1],
+            )[0]
+        else:
+            dom_uk = None
         zone = {
             "zone_id": "UK",
             "name_de": "Großbritannien",
@@ -210,13 +254,22 @@ def fetch_uk_neso(now_utc: datetime) -> tuple[list[dict], dict]:
             "carbon_free_pct": cf_pct,
             "source": "UK NESO Carbon Intensity",
         }
+        if dom_uk:
+            zone["dominant_source"] = dom_uk
         return [zone], {"source_id": "uk_neso", "status": "OK", "zones_updated": 1, "message": "UK Live OK"}
     except Exception as e:
         return [], {"source_id": "uk_neso", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
-def fetch_energy_charts_fallback(existing_ids: set[str], now_utc: datetime) -> tuple[list[dict], dict]:
-    """Fallback for key European zones if ENTSO-E secret is not configured yet."""
+def fetch_energy_charts_fallback(
+    existing_ids: set[str],
+    now_utc: datetime,
+    prev_snapshot: dict | None,
+) -> tuple[list[dict], dict]:
+    """
+    Fallback for key European zones using real /public_power mixes (including nuclear!)
+    instead of /signal heuristics, with graceful fallback to previous snapshot on HTTP 429.
+    """
     targets = [
         ("DE-LU", "de", "Deutschland / Luxemburg", "DE"),
         ("FR", "fr", "Frankreich", "FR"),
@@ -233,35 +286,68 @@ def fetch_energy_charts_fallback(existing_ids: set[str], now_utc: datetime) -> t
         ("CZ", "cz", "Tschechien", "CZ"),
         ("PT", "pt", "Portugal", "PT"),
     ]
+    prev_by_id = {z["zone_id"]: z for z in (prev_snapshot or {}).get("zones", []) if isinstance(z, dict) and "zone_id" in z}
     out = []
+    start_iso = (now_utc - timedelta(hours=6)).strftime("%Y-%m-%d")
+    end_iso = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+
     for zid, country, name_de, cc in targets:
         if zid in existing_ids:
             continue
-        code, body = http_get(f"https://api.energy-charts.info/signal?country={country}")
+        code, body = http_get(f"https://api.energy-charts.info/public_power?country={country}&start={start_iso}&end={end_iso}")
+        parsed_zone = None
         if code == 200 and body:
             try:
-                parsed = json.loads(body)
-                shares = [s for s in parsed.get("share", []) if s is not None]
-                if shares:
-                    ren = round(float(shares[-1]), 1)
-                    co2_est = round(max(20.0, (100.0 - ren) * 5.8), 1)
-                    out.append({
+                gr = json.loads(body)
+                gen_mw: dict[str, float] = {}
+                for pt in gr.get("production_types", []):
+                    nm = str(pt.get("name", "")).lower()
+                    vals = [v for v in pt.get("data", []) if v is not None]
+                    if not vals:
+                        continue
+                    v = max(0.0, float(vals[-1]))
+                    if "solar" in nm:
+                        gen_mw["solar"] = gen_mw.get("solar", 0.0) + v
+                    elif "wind offshore" in nm:
+                        gen_mw["wind_offshore"] = gen_mw.get("wind_offshore", 0.0) + v
+                    elif "wind onshore" in nm or nm == "wind":
+                        gen_mw["wind_onshore"] = gen_mw.get("wind_onshore", 0.0) + v
+                    elif "hydro" in nm and "pumped storage consumption" not in nm:
+                        gen_mw["hydro"] = gen_mw.get("hydro", 0.0) + v
+                    elif "biomass" in nm or "geothermal" in nm:
+                        gen_mw["biomass"] = gen_mw.get("biomass", 0.0) + v
+                    elif "nuclear" in nm:
+                        gen_mw["nuclear"] = gen_mw.get("nuclear", 0.0) + v
+                    elif "fossil gas" in nm or "natural gas" in nm:
+                        gen_mw["gas"] = gen_mw.get("gas", 0.0) + v
+                    elif "hard coal" in nm:
+                        gen_mw["hard_coal"] = gen_mw.get("hard_coal", 0.0) + v
+                    elif "brown coal" in nm or "lignite" in nm:
+                        gen_mw["lignite"] = gen_mw.get("lignite", 0.0) + v
+                    elif "oil" in nm:
+                        gen_mw["oil"] = gen_mw.get("oil", 0.0) + v
+                metrics = compute_mix_metrics(gen_mw)
+                if metrics:
+                    parsed_zone = {
                         "zone_id": zid,
                         "name_de": name_de,
                         "country_code": cc,
                         "region": "EUROPE",
                         "data_tier": "LIVE",
                         "updated_utc": int(now_utc.timestamp()),
-                        "co2_lifecycle": co2_est,
-                        "co2_direct": round(co2_est * 0.86, 1),
-                        "ren_pct": ren,
-                        "carbon_free_pct": ren,
-                        "source": "Energy-Charts Signal",
-                    })
+                        **metrics,
+                        "source": "Energy-Charts Mix (CC BY 4.0)",
+                    }
             except Exception:
                 pass
-        time.sleep(0.6)
-    return out, {"source_id": "energy_charts", "status": "OK" if out else "IDLE", "zones_updated": len(out), "message": "Fallback aktiv" if out else "Nicht benötigt"}
+        if parsed_zone:
+            out.append(parsed_zone)
+        elif zid in prev_by_id:
+            # Reuse last known snapshot cleanly instead of emitting null/error on HTTP 429
+            out.append(prev_by_id[zid])
+        time.sleep(2.2)
+
+    return out, {"source_id": "energy_charts", "status": "OK" if out else "IDLE", "zones_updated": len(out), "message": "Fallback aktiv" if out else "Nicht benötigt (ENTSO-E aktiv)"}
 
 
 US_EIA_REGIONS = [
@@ -758,10 +844,373 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
     }
 
 
+PRICE_CACHE_BIDS = [
+    "DE-LU", "FR", "AT", "CH", "NL", "BE", "ES", "PT", "IT-North", "PL",
+    "CZ", "DK1", "DK2", "NO1", "NO2", "SE3", "SE4", "FI", "GR", "RO", "HU", "SK", "HR", "SI",
+]
+
+
+def update_eu_prices_cache(
+    now_utc: datetime,
+    de_prices: list[dict],
+    prev_cache: dict | None,
+) -> tuple[dict, dict]:
+    """
+    Maintains 1x-daily cached EU day-ahead spot prices (CC BY 4.0 from Energy-Charts)
+    to colorize the Europe Spot-Price map without calling /price on every 30-min run.
+    Caps fresh fetches at 8 zones per run so Energy-Charts HTTP 429 never triggers.
+    """
+    cache_zones: dict = dict((prev_cache or {}).get("zones", {}))
+    today_date = now_utc.strftime("%Y-%m-%d")
+    tomorrow_date = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+    today_start_ts = int(datetime.strptime(today_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+    tomorrow_start_ts = today_start_ts + 86400
+
+    # Reuse DE-LU prices already fetched for de_lu_detail.json
+    if de_prices:
+        cache_zones["DE-LU"] = {
+            "date": today_date,
+            "has_tomorrow": any(p["ts"] >= tomorrow_start_ts for p in de_prices),
+            "slots": [[p["ts"], p["spot"]] for p in de_prices[-192:]],
+        }
+
+    fetches = 0
+    for bzn in PRICE_CACHE_BIDS:
+        if bzn == "DE-LU":
+            continue
+        existing = cache_zones.get(bzn)
+        has_today = isinstance(existing, dict) and any(today_start_ts <= s[0] < tomorrow_start_ts for s in existing.get("slots", []))
+        has_tomorrow = isinstance(existing, dict) and any(s[0] >= tomorrow_start_ts for s in existing.get("slots", []))
+        need_tomorrow = (now_utc.hour >= 12) and not has_tomorrow
+        if has_today and not need_tomorrow:
+            continue
+        if fetches >= 8:
+            continue
+        fetches += 1
+        code, body = http_get(f"https://api.energy-charts.info/price?bzn={urllib.parse.quote(bzn)}&start={today_date}&end={tomorrow_date}")
+        if code == 200 and body:
+            try:
+                pr = json.loads(body)
+                ts_arr = pr.get("unix_seconds", [])
+                val_arr = pr.get("price", [])
+                slots = [[int(t), round(float(v), 2)] for t, v in zip(ts_arr, val_arr) if v is not None]
+                if slots:
+                    cache_zones[bzn] = {
+                        "date": today_date,
+                        "has_tomorrow": any(s[0] >= tomorrow_start_ts for s in slots),
+                        "slots": slots,
+                    }
+            except Exception:
+                pass
+        elif code == 429:
+            break
+        time.sleep(2.3)
+
+    return {
+        "updated_utc": int(now_utc.timestamp()),
+        "zones": cache_zones,
+    }, {
+        "source_id": "eu_spot_prices",
+        "status": "OK",
+        "zones_updated": len(cache_zones),
+        "message": f"{len(cache_zones)} EU-Preiszonen im Tages-Cache ({fetches} neu)",
+    }
+
+
+def lookup_current_spot(price_cache: dict, zone_id: str, now_ts: int) -> float | None:
+    entry = price_cache.get("zones", {}).get(zone_id)
+    if not isinstance(entry, dict):
+        return None
+    best_spot = None
+    best_dt = 10**9
+    for pair in entry.get("slots", []):
+        if len(pair) < 2:
+            continue
+        dt = abs(now_ts - int(pair[0]))
+        if dt < best_dt and dt <= 5400:
+            best_dt = dt
+            best_spot = float(pair[1])
+    return best_spot
+
+
+TRADE_PARTNER_NORM = {
+    "france": "FR", "fr": "FR",
+    "austria": "AT", "at": "AT",
+    "switzerland": "CH", "ch": "CH",
+    "netherlands": "NL", "nl": "NL",
+    "belgium": "BE", "be": "BE",
+    "poland": "PL", "pl": "PL",
+    "czech republic": "CZ", "czechia": "CZ", "cz": "CZ",
+    "denmark": "DK1", "denmark 1": "DK1", "denmark 2": "DK2", "dk1": "DK1", "dk2": "DK2", "dk": "DK1",
+    "norway": "NO2", "norway 2": "NO2", "no2": "NO2", "no": "NO2",
+    "sweden": "SE4", "sweden 4": "SE4", "se4": "SE4", "se": "SE4",
+    "luxembourg": "DE-LU", "lu": "DE-LU",
+    "united kingdom": "UK", "great britain": "UK", "uk": "UK", "gb": "UK",
+}
+
+
+def _aggregate_energy_charts_trade(endpoint: str, start_iso: str, end_iso: str) -> list[dict] | None:
+    code, body = http_get(f"https://api.energy-charts.info/{endpoint}?country=de&start={start_iso}&end={end_iso}", timeout=26)
+    if code != 200 or not body:
+        return None
+    try:
+        root = json.loads(body)
+        ts_arr = root.get("unix_seconds", [])
+        if len(ts_arr) < 2:
+            return None
+        # Compute dt_hours per interval (15m = 0.25h, 60m = 1.0h)
+        dts = []
+        for i in range(len(ts_arr)):
+            dt_sec = (ts_arr[i + 1] - ts_arr[i]) if i + 1 < len(ts_arr) else (ts_arr[i] - ts_arr[i - 1])
+            dts.append(max(0.25, min(1.0, dt_sec / 3600.0)))
+
+        totals: dict[str, list[float]] = {}
+        for c in root.get("countries", []):
+            raw_name = str(c.get("name", "")).strip()
+            if not raw_name or raw_name.lower() == "sum":
+                continue
+            vals = c.get("data", [])
+            non_null = [abs(float(v)) for v in vals if v is not None]
+            if not non_null:
+                continue
+            # Energy-Charts returns GW (magnitude < 60); normalize to GW -> GWh when integrating
+            to_gw = 1.0 if max(non_null) < 60.0 else 0.001
+            partner = TRADE_PARTNER_NORM.get(raw_name.lower(), raw_name.upper()[:6])
+            imp_gwh = 0.0
+            exp_gwh = 0.0
+            for i in range(min(len(ts_arr), len(vals))):
+                v = vals[i]
+                if v is None:
+                    continue
+                gw = float(v) * to_gw
+                gwh = abs(gw) * dts[i]
+                if gw >= 0:
+                    imp_gwh += gwh
+                else:
+                    exp_gwh += gwh
+            entry = totals.setdefault(partner, [0.0, 0.0])
+            entry[0] += imp_gwh
+            entry[1] += exp_gwh
+
+        return [
+            {"p": p, "imp": round(v[0], 1), "exp": round(v[1], 1)}
+            for p, v in sorted(totals.items(), key=lambda kv: kv[1][0] + kv[1][1], reverse=True)
+            if (v[0] + v[1]) > 0.5
+        ]
+    except Exception:
+        return None
+
+
+def update_trade_balance_de(now_utc: datetime, prev_trade: dict | None) -> tuple[dict, dict]:
+    """
+    Precomputes DE Import/Export balances (Physical cbpf + Commercial cbet) for 2023..2026
+    and monthly breakdowns for the current year. Completed years stay cached forever!
+    Caps fresh calls per run at 4 so it bootstraps safely without hitting HTTP 429.
+    """
+    cache = prev_trade if isinstance(prev_trade, dict) else {}
+    periods: dict = dict(cache.get("periods", {}))
+    cur_year = now_utc.year
+    cur_month_key = now_utc.strftime("%Y-%m")
+    today_iso = now_utc.strftime("%Y-%m-%d")
+
+    targets: list[tuple[str, str, str, bool]] = []
+    # Years (completed years cached permanently once present)
+    for yr in range(2023, cur_year + 1):
+        s_iso = f"{yr}-01-01"
+        e_iso = today_iso if yr == cur_year else f"{yr}-12-31"
+        targets.append((str(yr), s_iso, e_iso, yr == cur_year))
+    # Current year months up to current month
+    for m in range(1, now_utc.month + 1):
+        m_key = f"{cur_year}-{m:02d}"
+        s_iso = f"{m_key}-01"
+        if m == now_utc.month:
+            e_iso = today_iso
+        else:
+            next_m = datetime(cur_year + (m // 12), (m % 12) + 1, 1, tzinfo=timezone.utc) - timedelta(days=1)
+            e_iso = next_m.strftime("%Y-%m-%d")
+        targets.append((m_key, s_iso, e_iso, m_key == cur_month_key))
+
+    now_ts = int(now_utc.timestamp())
+    calls = 0
+    for p_key, s_iso, e_iso, is_mutable in targets:
+        for mode_key, endpoint in (("PHYSICAL", "cbpf"), ("COMMERCIAL", "cbet")):
+            full_key = f"{mode_key}_{p_key}"
+            existing = periods.get(full_key)
+            if isinstance(existing, dict) and existing.get("partners"):
+                if not is_mutable:
+                    continue
+                if now_ts - int(existing.get("updated_utc", 0)) < 21600:  # 6h TTL for live month/year
+                    continue
+            if calls >= 4:
+                continue
+            calls += 1
+            res = _aggregate_energy_charts_trade(endpoint, s_iso, e_iso)
+            if res:
+                periods[full_key] = {
+                    "updated_utc": now_ts,
+                    "partners": res,
+                }
+            time.sleep(2.4)
+
+    out = {
+        "generated_at_utc": now_ts,
+        "zone": "DE-LU",
+        "periods": periods,
+    }
+    return out, {
+        "source_id": "trade_balance_de",
+        "status": "OK",
+        "zones_updated": len(periods),
+        "message": f"{len(periods)} DE-Bilanzen bereit ({calls} neu)",
+    }
+
+
+def compute_germany_gsi_map(now_utc: datetime, prev_gsi: dict | None) -> tuple[dict | None, dict]:
+    """
+    Computes 48-hour hourly Green Power Index (0..100) for all 434 German districts
+    from 1 compact Open-Meteo batch request (42 Germany points), Energy-Charts 48h
+    ren_share_forecast, and live SMARD German TSO control area shares.
+    """
+    meta_path = Path("districts_meta.json")
+    if not meta_path.exists():
+        return prev_gsi, {"source_id": "germany_gsi", "status": "SKIPPED", "zones_updated": 0, "message": "districts_meta.json fehlt"}
+
+    districts = json.loads(meta_path.read_text(encoding="utf-8")).get("districts", [])
+    # 1. Single Open-Meteo grid request over Germany (42 pts)
+    lats = [47.6, 48.8, 50.0, 51.2, 52.4, 53.6, 54.8]
+    lons = [6.2, 7.9, 9.6, 11.3, 13.0, 14.6]
+    coords = [(la, lo) for la in lats for lo in lons]
+    lat_str = ",".join(str(c[0]) for c in coords)
+    lon_str = ",".join(str(c[1]) for c in coords)
+    om_url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat_str}&longitude={lon_str}"
+        "&hourly=wind_speed_100m,shortwave_radiation&wind_speed_unit=ms&timezone=UTC&forecast_days=3"
+    )
+    om_code, om_body = http_get(om_url, timeout=24)
+    if om_code != 200 or not om_body:
+        return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR" if not prev_gsi else "PARTIAL", "zones_updated": 0, "message": f"Open-Meteo HTTP {om_code}"}
+
+    # 2. National 48h ren_share_forecast
+    ec_ren_hourly: list[tuple[int, float]] = []
+    ec_code, ec_body = http_get("https://api.energy-charts.info/ren_share_forecast?country=de")
+    if ec_code == 200 and ec_body:
+        try:
+            ej = json.loads(ec_body)
+            for ts, val in zip(ej.get("unix_seconds", []), ej.get("ren_share", [])):
+                if val is not None:
+                    ec_ren_hourly.append((int(ts), float(val)))
+        except Exception:
+            pass
+
+    # 3. Quick SMARD TSO control area baseline boost (latest hour per TSO)
+    tso_boost: dict[str, float] = {"50Hertz": 5.0, "TenneT": 3.0, "Amprion": -3.0, "TransnetBW": -2.0}
+    try:
+        for area in ("50Hertz", "Amprion", "TenneT", "TransnetBW"):
+            idx_c, idx_b = http_get(f"https://www.smard.de/app/chart_data/410/{area}/index_hour.json", timeout=8)
+            w_c, w_b = http_get(f"https://www.smard.de/app/chart_data/4067/{area}/index_hour.json", timeout=8)
+            s_c, s_b = http_get(f"https://www.smard.de/app/chart_data/4068/{area}/index_hour.json", timeout=8)
+            if idx_c == 200 and w_c == 200 and s_c == 200:
+                t_l = json.loads(idx_b)["timestamps"][-1]
+                t_w = json.loads(w_b)["timestamps"][-1]
+                t_s = json.loads(s_b)["timestamps"][-1]
+                _, dl = http_get(f"https://www.smard.de/app/chart_data/410/{area}/410_{area}_hour_{t_l}.json", timeout=8)
+                _, dw = http_get(f"https://www.smard.de/app/chart_data/4067/{area}/4067_{area}_hour_{t_w}.json", timeout=8)
+                _, ds = http_get(f"https://www.smard.de/app/chart_data/4068/{area}/4068_{area}_hour_{t_s}.json", timeout=8)
+                lv = [p[1] for p in json.loads(dl)["series"] if p[1] is not None][-1]
+                wv = [p[1] for p in json.loads(dw)["series"] if p[1] is not None][-1]
+                sv = [p[1] for p in json.loads(ds)["series"] if p[1] is not None][-1]
+                if lv > 100:
+                    share = ((wv + sv) / lv) * 100.0
+                    tso_boost[area] = max(-14.0, min(18.0, (share - 55.0) * 0.25))
+    except Exception:
+        pass
+
+    try:
+        items = json.loads(om_body)
+        if isinstance(items, dict):
+            items = [items]
+        times = items[0].get("hourly", {}).get("time", [])
+        cur_hour_str = now_utc.strftime("%Y-%m-%dT%H:00")
+        start_idx = 0
+        for i, t in enumerate(times):
+            if t >= cur_hour_str:
+                start_idx = i
+                break
+        horizon = min(48, len(times) - start_idx)
+        if horizon <= 0:
+            return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR", "zones_updated": 0, "message": "Keine Stunden"}
+
+        start_ts = int(datetime.fromisoformat(times[start_idx]).replace(tzinfo=timezone.utc).timestamp())
+
+        # Extract [point][hour] arrays for fast interpolation
+        wind_grid = [[float(it["hourly"]["wind_speed_100m"][start_idx + h] or 0.0) for h in range(horizon)] for it in items]
+        solar_grid = [[float(it["hourly"]["shortwave_radiation"][start_idx + h] or 0.0) for h in range(horizon)] for it in items]
+
+        # Precompute national base % per hour
+        nat_base: list[float] = []
+        for h in range(horizon):
+            h_ts = start_ts + h * 3600
+            matched = None
+            if ec_ren_hourly:
+                matched = min(ec_ren_hourly, key=lambda pair: abs(pair[0] - h_ts))[1]
+            nat_base.append(matched if matched is not None else 55.0)
+
+        scores_map: dict[str, list[int]] = {}
+        for d in districts:
+            lat = float(d["lat"])
+            lon = float(d["lon"])
+            ww = float(d["ww"])
+            sw = float(d["sw"])
+            tso = str(d["t"])
+            boost = tso_boost.get(tso, 0.0)
+
+            # Inverse-distance interpolation across nearest grid points
+            weights = []
+            for p_idx, (gla, glo) in enumerate(coords):
+                d2 = (gla - lat) ** 2 + ((glo - lon) * 0.65) ** 2
+                if d2 < 2.2:
+                    weights.append((p_idx, 1.0 / max(0.02, d2)))
+            if not weights:
+                weights = [(0, 1.0)]
+            w_sum = sum(w for _, w in weights)
+
+            arr = []
+            for h in range(horizon):
+                w_spd = sum(wind_grid[pi][h] * w for pi, w in weights) / w_sum
+                s_rad = sum(solar_grid[pi][h] * w for pi, w in weights) / w_sum
+                # Wind capacity factor curve (cut-in ~3 m/s, rated ~12 m/s) + Solar PV curve
+                wind_cf = min(1.0, max(0.0, (w_spd - 2.2) / 10.5)) ** 1.35
+                solar_cf = min(1.0, max(0.0, s_rad / 650.0))
+                local_signal = (wind_cf * ww * 44.0) + (solar_cf * sw * 34.0)
+                base = nat_base[h] * 0.42 + boost * (0.55 if h < 12 else 0.25)
+                score = int(round(max(4.0, min(99.0, base + local_signal))))
+                arr.append(score)
+            scores_map[d["id"]] = arr
+
+        out = {
+            "generated_at_utc": int(now_utc.timestamp()),
+            "start_utc": start_ts,
+            "source": "SMARD Regelzonen + Energy-Charts + Open-Meteo (GitHub)",
+            "scores": scores_map,
+        }
+        return out, {
+            "source_id": "germany_gsi",
+            "status": "OK",
+            "zones_updated": len(scores_map),
+            "message": f"{len(scores_map)} Landkreise × {horizon}h berechnet",
+        }
+    except Exception as e:
+        return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
 def main():
     now_utc = datetime.now(timezone.utc)
     entsoe_key = os.environ.get("ENTSOE_API_KEY", "").strip()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
+    prev_snapshot = load_prev_json("world_snapshot.json")
+    prev_prices = load_prev_json("eu_prices_cache.json")
+    prev_trade = load_prev_json("trade_balance_de.json")
+    prev_gsi = load_prev_json("germany_gsi_map.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -779,7 +1228,7 @@ def main():
     source_health.append(us_health)
 
     existing_ids = {z["zone_id"] for z in all_zones}
-    ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc)
+    ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc, prev_snapshot)
     all_zones.extend(ec_zones)
     source_health.append(ec_health)
 
@@ -789,11 +1238,29 @@ def main():
     de_detail, de_health = fetch_de_lu_detail(now_utc)
     source_health.append(de_health)
 
+    eu_price_cache, price_health = update_eu_prices_cache(
+        now_utc, de_detail["prices"] if de_detail else [], prev_prices
+    )
+    source_health.append(price_health)
+
+    # Inject current hourly European spot prices into all matching zones for colored Spot Price map!
+    now_ts = int(now_utc.timestamp())
+    for z in all_zones:
+        sp = lookup_current_spot(eu_price_cache, z["zone_id"], now_ts)
+        if sp is not None:
+            z["spot_eur_mwh"] = round(sp, 2)
+
+    trade_de, trade_health = update_trade_balance_de(now_utc, prev_trade)
+    source_health.append(trade_health)
+
+    germany_gsi, gsi_health = compute_germany_gsi_map(now_utc, prev_gsi)
+    source_health.append(gsi_health)
+
     snapshot = {
         "meta": {
-            "generated_at_utc": int(now_utc.timestamp()),
+            "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.2",
+            "pipeline_version": "1.4",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -807,11 +1274,24 @@ def main():
     )
     (OUT_DIR / "wind_solar_grid.json").write_text(
         json.dumps(
-            {"generated_at_utc": int(now_utc.timestamp()), "points": grid_points},
+            {"generated_at_utc": now_ts, "points": grid_points},
             separators=(",", ":"),
         ),
         encoding="utf-8",
     )
+    (OUT_DIR / "eu_prices_cache.json").write_text(
+        json.dumps(eu_price_cache, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    (OUT_DIR / "trade_balance_de.json").write_text(
+        json.dumps(trade_de, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    if germany_gsi:
+        (OUT_DIR / "germany_gsi_map.json").write_text(
+            json.dumps(germany_gsi, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
     if de_detail:
         (OUT_DIR / "de_lu_detail.json").write_text(
             json.dumps(de_detail, ensure_ascii=False, separators=(",", ":")),
@@ -822,7 +1302,7 @@ def main():
             json.dumps(us_detail, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
-    print(f"Snapshot generated: {len(all_zones)} live zones, {len(grid_points)} grid points, de_detail={'OK' if de_detail else 'NONE'}, us_regions={len(us_detail['regions']) if us_detail else 0}.")
+    print(f"Snapshot generated v1.4: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
