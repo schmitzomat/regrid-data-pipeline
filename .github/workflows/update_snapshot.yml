@@ -37,7 +37,7 @@ jobs:
         run: |
           mkdir -p prev
           BASE="https://schmitzomat.github.io/regrid-data-pipeline/${REGRID_FEED_SLUG}"
-          for name in world_snapshot eu_prices_cache trade_balance_de germany_gsi_map expansion_and_gas grid_events de_charging_plz us_detail de_lu_detail; do
+          for name in world_snapshot eu_prices_cache trade_balance_de germany_gsi_map expansion_and_gas grid_events de_charging_plz us_detail de_lu_detail global_details; do
             curl -sfL "${BASE}/${name}.enc" -o "prev/${name}.enc" || true
           done
           python fetch_snapshot.py --decrypt-prev

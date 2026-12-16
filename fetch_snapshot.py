@@ -45,6 +45,8 @@ LIFECYCLE_CO2 = {
     "wind_offshore": 12.0,
     "hydro": 24.0,
     "biomass": 230.0,
+    "geothermal": 38.0,
+    "other_ren": 35.0,
     "nuclear": 12.0,
     "gas": 490.0,
     "hard_coal": 820.0,
@@ -60,6 +62,8 @@ DIRECT_CO2 = {
     "wind_offshore": 0.0,
     "hydro": 0.0,
     "biomass": 0.0,
+    "geothermal": 0.0,
+    "other_ren": 0.0,
     "nuclear": 0.0,
     "gas": 370.0,
     "hard_coal": 760.0,
@@ -106,6 +110,12 @@ ENTSOE_ZONES = {
     "EE": ("10Y1001A1001A39I", "Estland", "EE"),
     "LV": ("10YLV-1001A00074", "Lettland", "LV"),
     "LT": ("10YLT-1001A0008Q", "Litauen", "LT"),
+    "BA": ("10YBA-JPCC-----D", "Bosnien und Herzegowina", "BA"),
+    "ME": ("10YCS-CG-TSO---S", "Montenegro", "ME"),
+    "MK": ("10YMK-MEPSO----8", "Nordmazedonien", "MK"),
+    "MD": ("10Y1001A1001A990", "Moldau", "MD"),
+    "XK": ("10Y1001C--00100H", "Kosovo", "XK"),
+    "GE": ("10Y1001A1001B012", "Georgien", "GE"),
 }
 
 ENTSOE_PSR_MAP = {
@@ -114,13 +124,17 @@ ENTSOE_PSR_MAP = {
     "B04": "gas",
     "B05": "hard_coal",
     "B06": "oil",
+    "B09": "geothermal",
     "B10": "hydro",
     "B11": "hydro",
     "B12": "hydro",
     "B14": "nuclear",
+    "B15": "other_ren",
     "B16": "solar",
+    "B17": "biomass",
     "B18": "wind_offshore",
     "B19": "wind_onshore",
+    "B20": "other",
 }
 
 
@@ -189,7 +203,7 @@ def compute_mix_metrics(gen_mw: dict[str, float]) -> dict:
         return {}
     ren = sum(
         max(0.0, gen_mw.get(k, 0.0))
-        for k in ("solar", "wind_onshore", "wind_offshore", "hydro", "biomass")
+        for k in ("solar", "wind_onshore", "wind_offshore", "hydro", "biomass", "geothermal", "other_ren")
     )
     cf = ren + max(0.0, gen_mw.get("nuclear", 0.0))
     co2_life = sum(max(0.0, v) * LIFECYCLE_CO2.get(k, 400.0) for k, v in gen_mw.items()) / total
@@ -275,16 +289,64 @@ def fetch_entsoe_europe(token: str, now_utc: datetime) -> tuple[list[dict], dict
     }
 
 
-def fetch_uk_neso(now_utc: datetime) -> tuple[list[dict], dict]:
+UK_REGION_NAMES_DE = {
+    "North Scotland": "Nordschottland",
+    "South Scotland": "Südschottland",
+    "North West England": "Nordwestengland",
+    "North East England": "Nordostengland",
+    "Yorkshire": "Yorkshire",
+    "North Wales & Merseyside": "Nordwales & Merseyside",
+    "South Wales": "Südwales",
+    "West Midlands": "West Midlands",
+    "East Midlands": "East Midlands",
+    "East England": "Ostengland",
+    "South West England": "Südwestengland",
+    "South England": "Südengland",
+    "London": "London",
+    "South East England": "Südostengland",
+    "England": "England",
+    "Scotland": "Schottland",
+    "Wales": "Wales",
+    "GB": "Großbritannien Gesamt",
+}
+
+
+def _uk_mix_to_slot(ts_sec: int, by_fuel: dict[str, float]) -> dict:
+    sol = round(max(0.0, by_fuel.get("solar", 0.0)), 1)
+    won = round(max(0.0, by_fuel.get("wind", 0.0)), 1)
+    hyd = round(max(0.0, by_fuel.get("hydro", 0.0)), 1)
+    bio = round(max(0.0, by_fuel.get("biomass", 0.0)), 1)
+    nuc = round(max(0.0, by_fuel.get("nuclear", 0.0)), 1)
+    gas = round(max(0.0, by_fuel.get("gas", 0.0)), 1)
+    hc = round(max(0.0, by_fuel.get("coal", 0.0)), 1)
+    oth = round(max(0.0, by_fuel.get("other", 0.0) + by_fuel.get("imports", 0.0)), 1)
+    ren_pct = round(min(100.0, sol + won + hyd + bio), 1)
+    return {
+        "ts": ts_sec,
+        "sol": sol,
+        "won": won,
+        "hyd": hyd,
+        "bio": bio,
+        "nuc": nuc,
+        "gas": gas,
+        "hc": hc,
+        "oth": oth,
+        "ren": ren_pct,
+    }
+
+
+def fetch_uk_neso(now_utc: datetime, prev_uk_detail: dict | None = None) -> tuple[list[dict], dict | None, dict]:
+    """Fetches UK NESO live CO2 + 24h percentage Origin-Chart + all 18 UK regions (OGL v3.0)."""
     code, body = http_get("https://api.carbonintensity.org.uk/intensity")
     if code != 200 or not body:
-        return [], {"source_id": "uk_neso", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+        return [], prev_uk_detail, {"source_id": "uk_neso", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
     try:
         data = json.loads(body)["data"][0]["intensity"]
         co2 = data.get("actual") or data.get("forecast")
         gen_code, gen_body = http_get("https://api.carbonintensity.org.uk/generation")
         ren_pct = None
         cf_pct = None
+        dom_uk = None
         if gen_code == 200 and gen_body:
             mix = json.loads(gen_body)["data"]["generationmix"]
             by_fuel = {m["fuel"]: float(m["perc"]) for m in mix}
@@ -302,8 +364,7 @@ def fetch_uk_neso(now_utc: datetime) -> tuple[list[dict], dict]:
                 }.items(),
                 key=lambda kv: kv[1],
             )[0]
-        else:
-            dom_uk = None
+
         zone = {
             "zone_id": "UK",
             "name_de": "Großbritannien",
@@ -319,9 +380,72 @@ def fetch_uk_neso(now_utc: datetime) -> tuple[list[dict], dict]:
         }
         if dom_uk:
             zone["dominant_source"] = dom_uk
-        return [zone], {"source_id": "uk_neso", "status": "OK", "zones_updated": 1, "message": "UK Live OK"}
+
+        # Fetch 24h half-hourly generation mix & 18 UK regions for global_details.json
+        uk_regions: list[dict] = []
+        from_iso = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%MZ")
+        to_iso = now_utc.strftime("%Y-%m-%dT%H:%MZ")
+        h_code, h_body = http_get(f"https://api.carbonintensity.org.uk/generation/{from_iso}/{to_iso}", timeout=16)
+        hist_slots: list[dict] = []
+        if h_code == 200 and h_body:
+            for item in json.loads(h_body).get("data", []):
+                try:
+                    t_str = str(item.get("from", "")).replace("Z", "+00:00")
+                    ts_s = int(datetime.fromisoformat(t_str).timestamp())
+                    bf = {m["fuel"]: float(m["perc"]) for m in item.get("generationmix", [])}
+                    hist_slots.append(_uk_mix_to_slot(ts_s, bf))
+                except Exception:
+                    pass
+        if hist_slots:
+            uk_regions.append({
+                "id": "UK",
+                "name_de": "Großbritannien Gesamt",
+                "updated_utc": hist_slots[-1]["ts"],
+                "co2_lifecycle": float(co2),
+                "co2_direct": round(float(co2) * 0.85, 1),
+                "ren_pct": ren_pct if ren_pct is not None else hist_slots[-1]["ren"],
+                "carbon_free_pct": cf_pct if cf_pct is not None else round(min(100.0, hist_slots[-1]["ren"] + hist_slots[-1]["nuc"]), 1),
+                "generation": hist_slots[-48:],
+            })
+
+        reg_code, reg_body = http_get("https://api.carbonintensity.org.uk/regional", timeout=14)
+        if reg_code == 200 and reg_body:
+            try:
+                reg_root = json.loads(reg_body).get("data", [])[0]
+                t_str = str(reg_root.get("from", "")).replace("Z", "+00:00")
+                reg_ts = int(datetime.fromisoformat(t_str).timestamp()) if t_str else int(now_utc.timestamp())
+                for reg in reg_root.get("regions", []):
+                    rid_num = reg.get("regionid")
+                    sname = str(reg.get("shortname", "")).strip()
+                    if not sname or sname.upper() == "GB":
+                        continue
+                    r_co2 = float((reg.get("intensity") or {}).get("forecast") or co2)
+                    bf = {m["fuel"]: float(m["perc"]) for m in reg.get("generationmix", [])}
+                    r_slot = _uk_mix_to_slot(reg_ts, bf)
+                    r_ren = r_slot["ren"]
+                    r_cf = round(min(100.0, r_ren + r_slot["nuc"]), 1)
+                    uk_regions.append({
+                        "id": f"UK-{rid_num}",
+                        "name_de": UK_REGION_NAMES_DE.get(sname, sname),
+                        "updated_utc": reg_ts,
+                        "co2_lifecycle": round(r_co2, 1),
+                        "co2_direct": round(r_co2 * 0.85, 1),
+                        "ren_pct": r_ren,
+                        "carbon_free_pct": r_cf,
+                        "generation": [r_slot],
+                    })
+            except Exception:
+                pass
+
+        uk_detail = {
+            "source": "UK NESO Carbon Intensity (OGL v3.0)",
+            "unit_is_percent": True,
+            "regions": uk_regions,
+        } if uk_regions else prev_uk_detail
+
+        return [zone], uk_detail, {"source_id": "uk_neso", "status": "OK", "zones_updated": 1, "message": f"UK Live + {max(0, len(uk_regions) - 1)} Regionen OK"}
     except Exception as e:
-        return [], {"source_id": "uk_neso", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+        return [], prev_uk_detail, {"source_id": "uk_neso", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
 def fetch_energy_charts_fallback(
@@ -1688,13 +1812,57 @@ def fetch_expansion_and_gas(
     }
 
 
-def fetch_openelectricity_au(api_key: str, now_utc: datetime) -> tuple[list[dict], dict]:
+def _build_mw_slot(ts_sec: int, g: dict[str, float]) -> dict | None:
+    sol = round(max(0.0, g.get("solar", 0.0)), 1)
+    won = round(max(0.0, g.get("wind_onshore", 0.0)), 1)
+    wof = round(max(0.0, g.get("wind_offshore", 0.0)), 1)
+    hyd = round(max(0.0, g.get("hydro", 0.0)), 1)
+    bio = round(max(0.0, g.get("biomass", 0.0)), 1)
+    nuc = round(max(0.0, g.get("nuclear", 0.0)), 1)
+    gas = round(max(0.0, g.get("gas", 0.0)), 1)
+    hc = round(max(0.0, g.get("hard_coal", 0.0)), 1)
+    oil = round(max(0.0, g.get("oil", 0.0)), 1)
+    bat = round(g.get("battery", 0.0), 1)
+    oth = round(max(0.0, g.get("other", 0.0)), 1)
+    tot_gen = sol + won + wof + hyd + bio + nuc + gas + hc + oil + oth + max(0.0, bat)
+    if tot_gen <= 5.0:
+        return None
+    load_mw = round(g.get("load", tot_gen), 1)
+    res_mw = round(max(0.0, load_mw - sol - won - wof), 1)
+    ren_pct = round(((sol + won + wof + hyd + bio) / tot_gen) * 100.0, 1)
+    slot = {
+        "ts": ts_sec,
+        "sol": sol,
+        "won": won,
+        "wof": wof,
+        "hyd": hyd,
+        "bio": bio,
+        "nuc": nuc,
+        "gas": gas,
+        "hc": hc,
+        "oil": oil,
+        "bat": bat,
+        "oth": oth,
+        "load": load_mw,
+        "res": res_mw,
+        "ren": ren_pct,
+    }
+    if "net_import" in g:
+        slot["im"] = round(g["net_import"], 1)
+    return slot
+
+
+def fetch_openelectricity_au(
+    api_key: str,
+    now_utc: datetime,
+    prev_au_detail: dict | None = None,
+) -> tuple[list[dict], dict | None, dict]:
     """
-    Fetches compact AU NEM & WEM live generation summaries via Open Electricity API v4 (CC BY-NC 4.0).
+    Fetches AU NEM & WEM 24h hourly generation mixes & summaries via Open Electricity API v4 (CC BY-NC 4.0).
     Only compact summary values are stored and strictly AES-256 encrypted via Option A (no raw bulk distribution!).
     """
     if not api_key:
-        return [], {"source_id": "openelectricity", "status": "SKIPPED", "zones_updated": 0, "message": "Kein Key"}
+        return [], prev_au_detail, {"source_id": "openelectricity", "status": "SKIPPED", "zones_updated": 0, "message": "Kein Key"}
 
     hdrs = {"Authorization": f"Bearer {api_key}"}
     ft_map = {
@@ -1708,37 +1876,66 @@ def fetch_openelectricity_au(api_key: str, now_utc: datetime) -> tuple[list[dict
         "oil": "oil",
     }
     zones_out = []
-    for net, zid, name_de in (("NEM", "AU-NEM", "Australien (Ost/Süd NEM)"), ("WEM", "AU-WEM", "Australien (West WEM)")):
-        url = f"https://api.openelectricity.org.au/v4/data/network/{net}?metrics=power&interval=1h&secondary_grouping=fueltech_group&limit=3"
-        code, body = http_get(url, timeout=16, headers=hdrs)
+    regions_out = []
+    for net, zid, reg_id, name_de in (
+        ("NEM", "AU-NEM", "NEM", "Australien Ost/Süd (NEM)"),
+        ("WEM", "AU-WEM", "WEM", "Australien West (WEM)"),
+    ):
+        url = f"https://api.openelectricity.org.au/v4/data/network/{net}?metrics=power&interval=1h&secondary_grouping=fueltech_group&limit=24"
+        code, body = http_get(url, timeout=20, headers=hdrs)
         if code != 200 or not body:
             continue
         try:
             root = json.loads(body)
-            gen_mw: dict[str, float] = {}
+            by_ts: dict[int, dict[str, float]] = {}
             for block in root.get("data", []):
                 for res in block.get("results", []):
                     cols = res.get("columns", {}) if isinstance(res.get("columns"), dict) else {}
                     ft = str(cols.get("fueltech_group") or res.get("name") or "").lower()
-                    pts = res.get("data", [])
-                    vals = [float(p[1]) for p in pts if isinstance(p, list) and len(p) >= 2 and p[1] is not None]
-                    if not vals:
-                        continue
-                    v = max(0.0, vals[-1])
-                    mapped = ft_map.get(ft)
-                    if not mapped and "solar" in ft:
-                        mapped = "solar"
-                    elif not mapped and "wind" in ft:
-                        mapped = "wind_onshore"
-                    elif not mapped and "coal" in ft:
-                        mapped = "hard_coal"
-                    elif not mapped and "gas" in ft:
-                        mapped = "gas"
-                    elif not mapped and "hydro" in ft:
-                        mapped = "hydro"
-                    if mapped:
-                        gen_mw[mapped] = gen_mw.get(mapped, 0.0) + v
-            metrics = compute_mix_metrics(gen_mw)
+                    is_charge = "charging" in ft or "pumps" in ft
+                    is_discharge = "discharging" in ft or ft == "battery"
+                    mapped = None
+                    if not is_charge and not is_discharge:
+                        mapped = ft_map.get(ft)
+                        if not mapped and "solar" in ft:
+                            mapped = "solar"
+                        elif not mapped and "wind" in ft:
+                            mapped = "wind_onshore"
+                        elif not mapped and "coal" in ft:
+                            mapped = "hard_coal"
+                        elif not mapped and "gas" in ft:
+                            mapped = "gas"
+                        elif not mapped and "hydro" in ft:
+                            mapped = "hydro"
+                        elif not mapped and "bio" in ft:
+                            mapped = "biomass"
+                    for p in res.get("data", []):
+                        if not (isinstance(p, list) and len(p) >= 2 and p[1] is not None):
+                            continue
+                        try:
+                            ts_s = int(datetime.fromisoformat(str(p[0]).replace("Z", "+00:00")).timestamp())
+                        except Exception:
+                            continue
+                        val = float(p[1])
+                        slot_g = by_ts.setdefault(ts_s, {})
+                        if is_charge:
+                            slot_g["battery"] = slot_g.get("battery", 0.0) - abs(val)
+                        elif is_discharge:
+                            slot_g["battery"] = slot_g.get("battery", 0.0) + max(0.0, val)
+                        elif mapped:
+                            slot_g[mapped] = slot_g.get(mapped, 0.0) + max(0.0, val)
+
+            sorted_ts = sorted(by_ts.keys())[-24:]
+            gen_slots = []
+            latest_gen_dict: dict[str, float] = {}
+            for ts_s in sorted_ts:
+                g = by_ts[ts_s]
+                sl = _build_mw_slot(ts_s, g)
+                if sl:
+                    gen_slots.append(sl)
+                    latest_gen_dict = {kk: vv for kk, vv in g.items() if kk != "battery" and vv >= 0.0}
+
+            metrics = compute_mix_metrics(latest_gen_dict)
             if metrics:
                 zones_out.append({
                     "zone_id": zid,
@@ -1750,15 +1947,425 @@ def fetch_openelectricity_au(api_key: str, now_utc: datetime) -> tuple[list[dict
                     **metrics,
                     "source": "Open Electricity (CC BY-NC 4.0)",
                 })
+                if gen_slots:
+                    regions_out.append({
+                        "id": reg_id,
+                        "name_de": name_de,
+                        "updated_utc": gen_slots[-1]["ts"],
+                        **metrics,
+                        "generation": gen_slots,
+                    })
         except Exception:
             pass
 
-    return zones_out, {
+    au_detail = {
+        "source": "Open Electricity (CC BY-NC 4.0)",
+        "unit_is_percent": False,
+        "regions": regions_out,
+    } if regions_out else prev_au_detail
+
+    return zones_out, au_detail, {
         "source_id": "openelectricity",
-        "status": "OK" if zones_out else "ERROR",
+        "status": "OK" if zones_out else ("PARTIAL" if prev_au_detail else "ERROR"),
         "zones_updated": len(zones_out),
-        "message": f"{len(zones_out)} AU-Netze live" if zones_out else "Keine AU-Daten",
+        "message": f"{len(zones_out)} AU-Netze 24h Live" if zones_out else "Keine AU-Daten",
     }
+
+
+def fetch_canada_live(now_utc: datetime, prev_ca_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches keyless live Canadian grid mixes from IESO Ontario (XML) + Hydro-Québec (JSON)."""
+    ca_regions: list[dict] = []
+    combined_latest: dict[str, float] = {}
+
+    # 1. Ontario IESO (hourly generator output XML)
+    on_code, on_xml = http_get("https://reports-public.ieso.ca/public/GenOutputCapability/PUB_GenOutputCapability.xml", timeout=22)
+    if on_code == 200 and on_xml:
+        try:
+            root = ET.fromstring(on_xml)
+            report_date_str = ""
+            for el in root.iter():
+                if el.tag.split("}")[-1] == "Date" and el.text:
+                    report_date_str = el.text.strip()[:10]
+                    break
+            if report_date_str:
+                base_dt = datetime.strptime(report_date_str, "%Y-%m-%d").replace(tzinfo=ZoneInfo("America/Toronto"))
+                on_by_hr: dict[int, dict[str, float]] = {}
+                on_map = {
+                    "NUCLEAR": "nuclear",
+                    "HYDRO": "hydro",
+                    "GAS": "gas",
+                    "WIND": "wind_onshore",
+                    "SOLAR": "solar",
+                    "BIOFUEL": "biomass",
+                }
+                for el in root.iter():
+                    if el.tag.split("}")[-1] != "Generator":
+                        continue
+                    ftype = ""
+                    outputs: list[tuple[int, float]] = []
+                    for ch in el:
+                        t = ch.tag.split("}")[-1]
+                        if t == "FuelType" and ch.text:
+                            ftype = ch.text.strip().upper()
+                        elif t == "Outputs":
+                            for out_el in ch:
+                                if out_el.tag.split("}")[-1] != "Output":
+                                    continue
+                                hr_v = None
+                                mw_v = None
+                                for och in out_el:
+                                    ot = och.tag.split("}")[-1]
+                                    if ot == "Hour" and och.text:
+                                        hr_v = int(och.text.strip())
+                                    elif ot == "EnergyMW" and och.text:
+                                        mw_v = float(och.text.strip())
+                                if hr_v is not None and mw_v is not None:
+                                    outputs.append((hr_v, mw_v))
+                    mapped = on_map.get(ftype)
+                    if not mapped or not outputs:
+                        continue
+                    for hr_v, mw_v in outputs:
+                        if mw_v > 0.0:
+                            ts_s = int((base_dt + timedelta(hours=max(0, hr_v - 1))).astimezone(timezone.utc).timestamp())
+                            d = on_by_hr.setdefault(ts_s, {})
+                            d[mapped] = d.get(mapped, 0.0) + mw_v
+                on_slots = []
+                latest_on = {}
+                for ts_s in sorted(on_by_hr.keys())[-24:]:
+                    g = on_by_hr[ts_s]
+                    sl = _build_mw_slot(ts_s, g)
+                    if sl:
+                        on_slots.append(sl)
+                        latest_on = g
+                m_on = compute_mix_metrics(latest_on)
+                if m_on and on_slots:
+                    for k, v in latest_on.items():
+                        combined_latest[k] = combined_latest.get(k, 0.0) + v
+                    ca_regions.append({
+                        "id": "CA-ON",
+                        "name_de": "Ontario (IESO)",
+                        "updated_utc": on_slots[-1]["ts"],
+                        **m_on,
+                        "generation": on_slots,
+                    })
+        except Exception:
+            pass
+
+    # 2. Québec Hydro-Québec open data JSON
+    qc_code, qc_body = http_get("https://www.hydroquebec.com/data/documents-donnees/donnees-ouvertes/json/production.json", timeout=18)
+    if qc_code == 200 and qc_body:
+        try:
+            qc_json = json.loads(qc_body)
+            details = qc_json.get("details", [])
+            qc_by_hr: dict[int, dict[str, float]] = {}
+            qc_tz = ZoneInfo("America/Toronto")
+            for row in details:
+                d_str = str(row.get("date", "")).strip()
+                vals = row.get("valeurs") or {}
+                if not d_str or not isinstance(vals, dict):
+                    continue
+                try:
+                    dt = datetime.fromisoformat(d_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=qc_tz)
+                    ts_h = (int(dt.astimezone(timezone.utc).timestamp()) // 3600) * 3600
+                except Exception:
+                    continue
+                g = {
+                    "hydro": max(0.0, float(vals.get("hydraulique") or 0.0)),
+                    "wind_onshore": max(0.0, float(vals.get("eolien") or 0.0)),
+                    "solar": max(0.0, float(vals.get("solaire") or 0.0)),
+                    "gas": max(0.0, float(vals.get("thermique") or 0.0)),
+                    "other": max(0.0, float(vals.get("autres") or 0.0)),
+                }
+                if sum(g.values()) > 50.0:
+                    qc_by_hr[ts_h] = g
+            qc_slots = []
+            latest_qc = {}
+            for ts_s in sorted(qc_by_hr.keys())[-24:]:
+                g = qc_by_hr[ts_s]
+                sl = _build_mw_slot(ts_s, g)
+                if sl:
+                    qc_slots.append(sl)
+                    latest_qc = g
+            m_qc = compute_mix_metrics(latest_qc)
+            if m_qc and qc_slots:
+                for k, v in latest_qc.items():
+                    combined_latest[k] = combined_latest.get(k, 0.0) + v
+                ca_regions.append({
+                    "id": "CA-QC",
+                    "name_de": "Québec (Hydro-Québec)",
+                    "updated_utc": qc_slots[-1]["ts"],
+                    **m_qc,
+                    "generation": qc_slots,
+                })
+        except Exception:
+            pass
+
+    ca_metrics = compute_mix_metrics(combined_latest)
+    ca_snap = None
+    if ca_metrics:
+        ca_snap = {
+            "zone_id": "CA",
+            "name_de": "Kanada",
+            "country_code": "CA",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **ca_metrics,
+            "source": "IESO Ontario & Hydro-Québec",
+        }
+    ca_detail = {
+        "source": "IESO Ontario & Hydro-Québec (Open Data)",
+        "unit_is_percent": False,
+        "regions": ca_regions,
+    } if ca_regions else prev_ca_detail
+    status = "OK" if ca_snap and len(ca_regions) >= 2 else ("PARTIAL" if (ca_snap or ca_detail) else "ERROR")
+    return ca_snap, ca_detail, {
+        "source_id": "canada_live",
+        "status": status,
+        "zones_updated": len(ca_regions),
+        "message": f"Kanada: {len(ca_regions)} Netzregionen live" if ca_regions else "Kanada nicht erreichbar",
+    }
+
+
+def _parse_num_clean(raw) -> float | None:
+    s = re.sub(r"<[^>]+>", "", str(raw or "")).replace(",", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except Exception:
+        return None
+
+
+def fetch_taiwan_live(now_utc: datetime, prev_tw_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches keyless 10-min live Taiwan generation mix from Taipower Open Data & builds a 24h rolling history."""
+    code, body = http_get("https://service.taipower.com.tw/data/opendata/apply/file/d006001/001.json", timeout=18)
+    if code != 200 or not body:
+        return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+    try:
+        root = json.loads(body)
+        rows = root.get("aaData", [])
+        gen_mw: dict[str, float] = {}
+        bat_mw = 0.0
+        for row in rows:
+            if not isinstance(row, list) or len(row) < 4:
+                continue
+            cat = re.sub(r"<[^>]+>", "", str(row[0])).strip()
+            unit = re.sub(r"<[^>]+>", "", str(row[1])).strip()
+            if not cat or "小計" in cat or "合計" in cat or "小計" in unit or "合計" in unit:
+                continue
+            mw = _parse_num_clean(row[3])
+            if mw is None:
+                continue
+            if "抽蓄負載" in cat or "儲能負載" in cat:
+                bat_mw -= abs(mw)
+            elif "儲能" in cat:
+                bat_mw += max(0.0, mw)
+            elif mw <= 0.0:
+                continue
+            elif "核能" in cat:
+                gen_mw["nuclear"] = gen_mw.get("nuclear", 0.0) + mw
+            elif "燃煤" in cat or "汽電共生" in cat:
+                gen_mw["hard_coal"] = gen_mw.get("hard_coal", 0.0) + mw
+            elif "燃氣" in cat or "複循環" in cat:
+                gen_mw["gas"] = gen_mw.get("gas", 0.0) + mw
+            elif "燃油" in cat or "輕油" in cat or "柴油" in cat:
+                gen_mw["oil"] = gen_mw.get("oil", 0.0) + mw
+            elif "水力" in cat or "抽蓄發電" in cat:
+                gen_mw["hydro"] = gen_mw.get("hydro", 0.0) + mw
+            elif "風力" in cat:
+                gen_mw["wind_onshore"] = gen_mw.get("wind_onshore", 0.0) + mw
+            elif "太陽能" in cat:
+                gen_mw["solar"] = gen_mw.get("solar", 0.0) + mw
+            elif "生質" in cat or "地熱" in cat:
+                gen_mw["biomass"] = gen_mw.get("biomass", 0.0) + mw
+            else:
+                gen_mw["other"] = gen_mw.get("other", 0.0) + mw
+
+        metrics = compute_mix_metrics(gen_mw)
+        if not metrics:
+            return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": "TW Mix leer"}
+
+        slot_dict = dict(gen_mw)
+        if abs(bat_mw) > 0.1:
+            slot_dict["battery"] = bat_mw
+        bucket_ts = (int(now_utc.timestamp()) // 1800) * 1800
+        cur_slot = _build_mw_slot(bucket_ts, slot_dict)
+
+        prev_slots = []
+        if isinstance(prev_tw_detail, dict) and prev_tw_detail.get("regions"):
+            prev_slots = list(prev_tw_detail["regions"][0].get("generation", []))
+        slot_by_ts = {int(s["ts"]): s for s in prev_slots if isinstance(s, dict) and "ts" in s}
+        if cur_slot:
+            slot_by_ts[bucket_ts] = cur_slot
+        rolling = [slot_by_ts[t] for t in sorted(slot_by_ts.keys())[-48:]]
+
+        tw_snap = {
+            "zone_id": "TW",
+            "name_de": "Taiwan",
+            "country_code": "TW",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "Taipower Open Data",
+        }
+        tw_detail = {
+            "source": "Taipower Open Data",
+            "unit_is_percent": False,
+            "regions": [{
+                "id": "TW",
+                "name_de": "Taiwan (Taipower)",
+                "updated_utc": bucket_ts,
+                **metrics,
+                "generation": rolling,
+            }],
+        }
+        return tw_snap, tw_detail, {"source_id": "taipower_tw", "status": "OK", "zones_updated": 1, "message": f"Taiwan 10-Min Live ({len(rolling)} Slots)"}
+    except Exception as e:
+        return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+_EN_MONTHS = (None, "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def fetch_ireland_eirgrid(now_utc: datetime, prev_ie_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches keyless live & 24h fuel mix for Ireland from EirGrid Smart Grid Dashboard."""
+    d_from = now_utc - timedelta(hours=24)
+    f_str = f"{d_from.day:02d}-{_EN_MONTHS[d_from.month]}-{d_from.year}+00:00"
+    t_str = f"{now_utc.day:02d}-{_EN_MONTHS[now_utc.month]}-{now_utc.year}+23:59"
+    url = f"https://www.smartgriddashboard.com/DashboardService.svc/data?area=fuelmix&region=ALL&datefrom={f_str}&dateto={t_str}"
+    code, body = http_get(url, timeout=16)
+    if code != 200 or not body:
+        return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+    try:
+        rows = json.loads(body).get("Rows", [])
+        by_ts: dict[int, dict[str, float]] = {}
+        ie_tz = ZoneInfo("Europe/Dublin")
+        for r in rows:
+            t_raw = str(r.get("EffectiveTime", "")).strip()
+            fn = str(r.get("FieldName", "")).strip().upper()
+            val = r.get("Value")
+            if not t_raw or val is None:
+                continue
+            try:
+                dt = datetime.strptime(t_raw[:19], "%d-%b-%Y %H:%M:%S").replace(tzinfo=ie_tz)
+                ts_s = int(dt.astimezone(timezone.utc).timestamp())
+            except Exception:
+                try:
+                    dt = datetime.strptime(t_raw[:16], "%d-%b-%Y %H:%M").replace(tzinfo=ie_tz)
+                    ts_s = int(dt.astimezone(timezone.utc).timestamp())
+                except Exception:
+                    continue
+            mw = float(val)
+            slot_g = by_ts.setdefault(ts_s, {})
+            if "COAL" in fn:
+                slot_g["hard_coal"] = slot_g.get("hard_coal", 0.0) + max(0.0, mw)
+            elif "GAS" in fn:
+                slot_g["gas"] = slot_g.get("gas", 0.0) + max(0.0, mw)
+            elif "WIND" in fn or "RENEW" in fn:
+                slot_g["wind_onshore"] = slot_g.get("wind_onshore", 0.0) + max(0.0, mw)
+            elif "SOLAR" in fn:
+                slot_g["solar"] = slot_g.get("solar", 0.0) + max(0.0, mw)
+            elif "HYDRO" in fn:
+                slot_g["hydro"] = slot_g.get("hydro", 0.0) + max(0.0, mw)
+            elif "NET_IMPORT" in fn:
+                slot_g["net_import"] = mw
+            elif "OTHER" in fn or "PEAT" in fn or "OIL" in fn:
+                slot_g["oil"] = slot_g.get("oil", 0.0) + max(0.0, mw)
+
+        slots = []
+        latest_g: dict[str, float] = {}
+        for ts_s in sorted(by_ts.keys())[-96:]:
+            g = by_ts[ts_s]
+            sl = _build_mw_slot(ts_s, g)
+            if sl:
+                slots.append(sl)
+                latest_g = {kk: vv for kk, vv in g.items() if kk != "net_import"}
+        metrics = compute_mix_metrics(latest_g)
+        if not metrics or not slots:
+            return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": "IE Mix leer"}
+
+        ie_snap = {
+            "zone_id": "IE",
+            "name_de": "Irland",
+            "country_code": "IE",
+            "region": "EUROPE",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "EirGrid Smart Grid Dashboard",
+        }
+        ie_detail = {
+            "source": "EirGrid Smart Grid Dashboard",
+            "unit_is_percent": False,
+            "regions": [{
+                "id": "IE",
+                "name_de": "Irland (EirGrid)",
+                "updated_utc": slots[-1]["ts"],
+                **metrics,
+                "generation": slots,
+            }],
+        }
+        return ie_snap, ie_detail, {"source_id": "eirgrid_ie", "status": "OK", "zones_updated": 1, "message": f"Irland Live ({len(slots)} Slots)"}
+    except Exception as e:
+        return None, prev_ie_detail, {"source_id": "eirgrid_ie", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+def fetch_spain_ree_fallback(now_utc: datetime) -> dict | None:
+    """Keyless Spain generation mix fallback from REE Redeia Open Data when ENTSO-E skips ES."""
+    s_iso = (now_utc - timedelta(days=2)).strftime("%Y-%m-%dT00:00")
+    e_iso = now_utc.strftime("%Y-%m-%dT23:59")
+    url = f"https://apidatos.ree.es/en/datos/generacion/estructura-generacion?start_date={urllib.parse.quote(s_iso)}&end_date={urllib.parse.quote(e_iso)}&time_trunc=day"
+    code, body = http_get(url, timeout=16)
+    if code != 200 or not body:
+        return None
+    try:
+        gen_mw: dict[str, float] = {}
+        for item in json.loads(body).get("included", []):
+            title = str((item.get("attributes") or {}).get("title") or item.get("type") or "").lower()
+            if "total generation" in title or "pumped" in title and "consumption" in title:
+                continue
+            vals = (item.get("attributes") or {}).get("values", [])
+            if not vals:
+                continue
+            v = max(0.0, float(vals[-1].get("value") or 0.0))
+            if v <= 0.1:
+                continue
+            if "solar" in title:
+                gen_mw["solar"] = gen_mw.get("solar", 0.0) + v
+            elif "wind" in title:
+                gen_mw["wind_onshore"] = gen_mw.get("wind_onshore", 0.0) + v
+            elif "hydro" in title:
+                gen_mw["hydro"] = gen_mw.get("hydro", 0.0) + v
+            elif "nuclear" in title:
+                gen_mw["nuclear"] = gen_mw.get("nuclear", 0.0) + v
+            elif "combined cycle" in title or "cogeneration" in title or "gas" in title:
+                gen_mw["gas"] = gen_mw.get("gas", 0.0) + v
+            elif "coal" in title:
+                gen_mw["hard_coal"] = gen_mw.get("hard_coal", 0.0) + v
+            elif "fuel" in title or "diesel" in title:
+                gen_mw["oil"] = gen_mw.get("oil", 0.0) + v
+            elif "renewable" in title or "waste" in title:
+                gen_mw["biomass"] = gen_mw.get("biomass", 0.0) + v
+        metrics = compute_mix_metrics(gen_mw)
+        if not metrics:
+            return None
+        return {
+            "zone_id": "ES",
+            "name_de": "Spanien",
+            "country_code": "ES",
+            "region": "EUROPE",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "REE Redeia Open Data",
+        }
+    except Exception:
+        return None
 
 
 def fetch_fingrid_fi(api_key: str, now_utc: datetime) -> tuple[dict | None, dict]:
@@ -1916,7 +2523,7 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
     prev_w = (prev_events or {}).get("forecast_dev_wind_mw") if isinstance(prev_events, dict) else None
     prev_s = (prev_events or {}).get("forecast_dev_solar_mw") if isinstance(prev_events, dict) else None
     prev_ts = int((prev_events or {}).get("forecast_dev_ts", 0) or 0) if isinstance(prev_events, dict) else 0
-    gen = (de_detail or {}).get("gen", []) if isinstance(de_detail, dict) else []
+    gen = (de_detail or {}).get("generation", []) if isinstance(de_detail, dict) else []
     if not gen:
         return prev_w, prev_s, prev_ts
 
@@ -1934,7 +2541,7 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
     act_wind = float(cur_slot.get("wo", 0) or 0) + float(cur_slot.get("wf", 0) or 0)
     act_solar = float(cur_slot.get("so", 0) or 0)
 
-    def _fc_at(prod_type: str) -> float | None:
+    def _fc_at(prod_type: str, act_ref: float) -> float | None:
         c, b = http_get(
             f"https://api.energy-charts.info/public_power_forecast?country=de&production_type={prod_type}",
             timeout=12,
@@ -1945,6 +2552,8 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
             rj = json.loads(b)
             ts_arr = rj.get("unix_seconds", [])
             vals = rj.get("forecast_values", [])
+            non_null = [abs(float(x)) for x in vals if x is not None]
+            scale = 1000.0 if (non_null and max(non_null) < 120.0 and act_ref > 500.0) else 1.0
             best_dt = 10**9
             best_v = None
             for t_val, f_val in zip(ts_arr, vals):
@@ -1953,16 +2562,16 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
                 dt = abs(int(t_val) - act_ts)
                 if dt < best_dt and dt <= 7200:
                     best_dt = dt
-                    best_v = float(f_val)
+                    best_v = float(f_val) * scale
             return best_v
         except Exception:
             return None
 
-    fc_won = _fc_at("wind_onshore")
+    fc_won = _fc_at("wind_onshore", act_wind)
     time.sleep(0.35)
-    fc_woff = _fc_at("wind_offshore")
+    fc_woff = _fc_at("wind_offshore", act_wind)
     time.sleep(0.35)
-    fc_sol = _fc_at("solar")
+    fc_sol = _fc_at("solar", act_solar)
 
     wind_dev = round(act_wind - ((fc_won or 0.0) + (fc_woff or 0.0)), 0) if (fc_won is not None or fc_woff is not None) else prev_w
     solar_dev = round(act_solar - fc_sol, 0) if fc_sol is not None else prev_s
@@ -2384,16 +2993,21 @@ def main():
     prev_charging = load_prev_json("de_charging_plz.json")
     prev_us_detail = load_prev_json("us_detail.json")
     prev_de_detail = load_prev_json("de_lu_detail.json")
+    prev_global_details = load_prev_json("global_details.json") or {}
+    prev_countries = prev_global_details.get("countries", {}) if isinstance(prev_global_details, dict) else {}
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
 
     # Parallelize completely independent external API providers (~3x faster pipeline!)
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_eu = pool.submit(fetch_entsoe_europe, entsoe_key, now_utc)
-        f_uk = pool.submit(fetch_uk_neso, now_utc)
+        f_uk = pool.submit(fetch_uk_neso, now_utc, prev_countries.get("UK"))
         f_us = pool.submit(fetch_us_eia_live_and_detail, eia_key, now_utc)
-        f_oe = pool.submit(fetch_openelectricity_au, oe_key, now_utc)
+        f_oe = pool.submit(fetch_openelectricity_au, oe_key, now_utc, prev_countries.get("AU"))
+        f_ca = pool.submit(fetch_canada_live, now_utc, prev_countries.get("CA"))
+        f_tw = pool.submit(fetch_taiwan_live, now_utc, prev_countries.get("TW"))
+        f_ie = pool.submit(fetch_ireland_eirgrid, now_utc, prev_countries.get("IE"))
         f_fi = pool.submit(fetch_fingrid_fi, fingrid_key, now_utc)
         f_fr = pool.submit(fetch_rte_fr, rte_gen_id, rte_gen_secret, now_utc)
         f_dkbe = pool.submit(fetch_energinet_dk_and_elia_be, now_utc)
@@ -2403,9 +3017,12 @@ def main():
         f_chg = pool.submit(fetch_de_charging_plz, now_utc, prev_charging)
 
         eu_zones, eu_health = f_eu.result()
-        uk_zones, uk_health = f_uk.result()
+        uk_zones, uk_detail, uk_health = f_uk.result()
         us_zones, us_detail, us_health = f_us.result()
-        oe_zones, oe_health = f_oe.result()
+        oe_zones, au_detail, oe_health = f_oe.result()
+        ca_snap, ca_detail, ca_health = f_ca.result()
+        tw_snap, tw_detail, tw_health = f_tw.result()
+        ie_snap, ie_detail, ie_health = f_ie.result()
         fi_snap, fi_health = f_fi.result()
         fr_snap, fr_nuc_mw, fr_nuc_pct, rte_health = f_fr.result()
         dk_co2, be_imb_price, be_sys_imb = f_dkbe.result()
@@ -2437,8 +3054,21 @@ def main():
     source_health.append(us_health)
     all_zones.extend(oe_zones)
     source_health.append(oe_health)
+    if ca_snap:
+        all_zones.append(ca_snap)
+    source_health.append(ca_health)
+    if tw_snap:
+        all_zones.append(tw_snap)
+    source_health.append(tw_health)
 
     by_id = {z["zone_id"]: z for z in all_zones}
+    if ie_snap and "IE" not in by_id:
+        by_id["IE"] = ie_snap
+    source_health.append(ie_health)
+    if "ES" not in by_id:
+        es_ree = fetch_spain_ree_fallback(now_utc)
+        if es_ree:
+            by_id["ES"] = es_ree
     source_health.append(fi_health)
     if fi_snap:
         by_id["FI"] = fi_snap
@@ -2460,14 +3090,30 @@ def main():
     # Sequential Energy-Charts consumers + GIE/outages in parallel with ec_fallback
     ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc, prev_snapshot)
     all_zones.extend(ec_zones)
+    existing_ids.update(z["zone_id"] for z in ec_zones)
     source_health.extend([ec_health, grid_health, de_health])
+
+    # Carry over any transiently skipped LIVE zones (e.g. ENTSO-E Balkan/Baltic hiccups) for up to 6 hours
+    now_ts = int(now_utc.timestamp())
+    if isinstance(prev_snapshot, dict):
+        for pz in prev_snapshot.get("zones", []):
+            if not isinstance(pz, dict):
+                continue
+            zid = pz.get("zone_id")
+            if (
+                zid
+                and zid not in existing_ids
+                and pz.get("data_tier") == "LIVE"
+                and (now_ts - int(pz.get("updated_utc", 0))) <= 21600
+            ):
+                all_zones.append(pz)
+                existing_ids.add(zid)
 
     eu_price_cache, price_health = update_eu_prices_cache(
         now_utc, de_detail["prices"] if de_detail else [], prev_prices
     )
     source_health.append(price_health)
 
-    now_ts = int(now_utc.timestamp())
     for z in all_zones:
         sp = lookup_current_spot(eu_price_cache, z["zone_id"], now_ts)
         if sp is not None:
@@ -2484,11 +3130,27 @@ def main():
     )
     source_health.extend([events_health, chg_health])
 
+    global_countries_out: dict[str, dict] = {}
+    for ck, entry in (
+        ("AU", au_detail),
+        ("UK", uk_detail),
+        ("CA", ca_detail),
+        ("TW", tw_detail),
+        ("IE", ie_detail),
+    ):
+        if isinstance(entry, dict) and entry.get("regions"):
+            global_countries_out[ck] = entry
+
+    global_details = {
+        "generated_at_utc": now_ts,
+        "countries": global_countries_out,
+    }
+
     snapshot = {
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.6.3",
+            "pipeline_version": "1.7.0",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -2498,6 +3160,10 @@ def main():
 
     (OUT_DIR / "world_snapshot.json").write_text(
         json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    (OUT_DIR / "global_details.json").write_text(
+        json.dumps(global_details, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
     (OUT_DIR / "wind_solar_grid.json").write_text(
@@ -2547,7 +3213,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.6.3: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.7.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
