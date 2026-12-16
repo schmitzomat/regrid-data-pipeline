@@ -314,6 +314,243 @@ def fetch_open_meteo_wind_solar_grid(now_utc: datetime) -> tuple[list[dict], dic
         return [], {"source_id": "open_meteo_grid", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
+def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
+    """
+    Aggregates DE-LU 15-min prices (yesterday..tomorrow), 48h generation mix,
+    cross-border flows, installed power, and 5-day DE weather forecast into a single
+    ~35 KB JSON so mobile clients only need 1 GitHub request instead of 5 direct API calls.
+    """
+    start_iso = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    end_price_iso = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d")
+    end_gen_iso = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    prices_out: list[dict] = []
+    gen_out: list[dict] = []
+    flows_out: list[dict] = []
+    installed_out: list[dict] = []
+    weather_out: list[dict] = []
+
+    # 1. DE-LU Prices (Energy-Charts -> aWATTar fallback)
+    p_code, p_body = http_get(f"https://api.energy-charts.info/price?bzn=DE-LU&start={start_iso}&end={end_price_iso}")
+    if p_code == 200 and p_body:
+        try:
+            pr = json.loads(p_body)
+            ts_arr = pr.get("unix_seconds", [])
+            val_arr = pr.get("price", [])
+            interval_min = 15
+            if len(ts_arr) >= 2:
+                d = int((ts_arr[1] - ts_arr[0]) // 60)
+                if 5 <= d <= 60:
+                    interval_min = d
+            for ts, val in zip(ts_arr, val_arr):
+                if val is not None:
+                    prices_out.append({"ts": int(ts), "spot": round(float(val), 2), "min": interval_min})
+        except Exception:
+            pass
+
+    if not prices_out:
+        now_ms = int(now_utc.timestamp() * 1000)
+        aw_code, aw_body = http_get(
+            f"https://api.awattar.de/v1/marketdata?start={now_ms - 86400000}&end={now_ms + 172800000}"
+        )
+        if aw_code == 200 and aw_body:
+            try:
+                for item in json.loads(aw_body).get("data", []):
+                    s_sec = int(item["start_timestamp"] // 1000)
+                    e_sec = int(item["end_timestamp"] // 1000)
+                    prices_out.append({
+                        "ts": s_sec,
+                        "spot": round(float(item["marketprice"]), 2),
+                        "min": max(15, min(60, (e_sec - s_sec) // 60)),
+                    })
+            except Exception:
+                pass
+
+    # 2. DE-LU Public Power Mix (48h)
+    g_code, g_body = http_get(f"https://api.energy-charts.info/public_power?country=de&start={start_iso}&end={end_gen_iso}")
+    if g_code == 200 and g_body:
+        try:
+            gr = json.loads(g_body)
+            ts_arr = gr.get("unix_seconds", [])
+            n = len(ts_arr)
+            buckets = {k: [0.0] * n for k in (
+                "solar", "wind_on", "wind_off", "hydro", "biomass", "nuclear",
+                "gas", "hard_coal", "lignite", "oil", "storage", "net_import", "load", "residual"
+            )}
+            ren_share: list[float | None] = [None] * n
+            for pt in gr.get("production_types", []):
+                name = str(pt.get("name", "")).lower()
+                data = pt.get("data", [])
+                lim = min(n, len(data))
+                target = None
+                if "solar" in name:
+                    target = "solar"
+                elif "wind offshore" in name:
+                    target = "wind_off"
+                elif "wind onshore" in name or name == "wind":
+                    target = "wind_on"
+                elif "pumped storage consumption" in name or "pumped storage charging" in name:
+                    target = "storage"
+                elif "hydro" in name:
+                    target = "hydro"
+                elif "biomass" in name or "geothermal" in name:
+                    target = "biomass"
+                elif "nuclear" in name:
+                    target = "nuclear"
+                elif "fossil gas" in name or "natural gas" in name:
+                    target = "gas"
+                elif "hard coal" in name:
+                    target = "hard_coal"
+                elif "brown coal" in name or "lignite" in name:
+                    target = "lignite"
+                elif "oil" in name:
+                    target = "oil"
+                elif "cross border electricity trading" in name:
+                    target = "net_import"
+                elif name == "load":
+                    target = "load"
+                elif "residual load" in name:
+                    target = "residual"
+                elif "renewable share of load" in name:
+                    for i in range(lim):
+                        if data[i] is not None:
+                            ren_share[i] = round(float(data[i]), 1)
+                if target:
+                    arr = buckets[target]
+                    for i in range(lim):
+                        if data[i] is not None:
+                            arr[i] += float(data[i])
+            # Keep every 4th point (hourly) for older slots and full 15-min for last 12h to keep file ultra-compact
+            recent_cut = max(0, n - 48)
+            for i in range(n):
+                if i < recent_cut and i % 4 != 0:
+                    continue
+                gen_out.append({
+                    "ts": int(ts_arr[i]),
+                    "so": round(buckets["solar"][i], 1),
+                    "wo": round(buckets["wind_on"][i], 1),
+                    "wf": round(buckets["wind_off"][i], 1),
+                    "hy": round(buckets["hydro"][i], 1),
+                    "bi": round(buckets["biomass"][i], 1),
+                    "nu": round(buckets["nuclear"][i], 1),
+                    "ga": round(buckets["gas"][i], 1),
+                    "hc": round(buckets["hard_coal"][i], 1),
+                    "li": round(buckets["lignite"][i], 1),
+                    "oi": round(buckets["oil"][i], 1),
+                    "st": round(buckets["storage"][i], 1),
+                    "im": round(buckets["net_import"][i], 1),
+                    "lo": round(buckets["load"][i], 1),
+                    "rl": round(buckets["residual"][i], 1),
+                    "rs": ren_share[i],
+                })
+        except Exception:
+            pass
+
+    # 3. DE Cross-Border Flows (cbpf)
+    f_code, f_body = http_get("https://api.energy-charts.info/cbpf?country=de")
+    if f_code == 200 and f_body:
+        try:
+            fr = json.loads(f_body)
+            ts_list = fr.get("unix_seconds", [])
+            latest_ts = int(ts_list[-1]) if ts_list else int(now_utc.timestamp())
+            for c in fr.get("countries", []):
+                cname = str(c.get("name", ""))
+                if cname.lower() == "sum":
+                    continue
+                vals = [v for v in c.get("data", []) if v is not None]
+                if not vals:
+                    continue
+                raw = float(vals[-1])
+                mw = round(raw * 1000.0 if abs(raw) < 30.0 else raw, 1)
+                if mw >= 0:
+                    flows_out.append({"from": cname, "to": "DE-LU", "ts": latest_ts, "mw": mw})
+                else:
+                    flows_out.append({"from": "DE-LU", "to": cname, "ts": latest_ts, "mw": abs(mw)})
+        except Exception:
+            pass
+
+    # 4. DE Installed Capacity
+    c_code, c_body = http_get("https://api.energy-charts.info/installed_power?country=de&time_step=yearly")
+    if c_code == 200 and c_body:
+        try:
+            cr = json.loads(c_body)
+            years = cr.get("time", [])
+            if years:
+                yr = int(str(years[-1])[:4])
+                mapped: dict[str, float] = {}
+                for pt in cr.get("production_types", []):
+                    nm = str(pt.get("name", "")).lower()
+                    vals = pt.get("data", [])
+                    if not vals or vals[-1] is None:
+                        continue
+                    mw = float(vals[-1]) * 1000.0
+                    key = None
+                    if "solar" in nm:
+                        key = "solar"
+                    elif "wind offshore" in nm:
+                        key = "wind_offshore"
+                    elif "wind onshore" in nm or nm == "wind":
+                        key = "wind_onshore"
+                    elif "hydro" in nm:
+                        key = "hydro"
+                    elif "biomass" in nm:
+                        key = "biomass"
+                    elif "gas" in nm:
+                        key = "gas"
+                    elif "hard coal" in nm:
+                        key = "hard_coal"
+                    elif "lignite" in nm or "brown coal" in nm:
+                        key = "lignite"
+                    if key:
+                        mapped[key] = mapped.get(key, 0.0) + mw
+                for k, v in mapped.items():
+                    installed_out.append({"year": yr, "key": k, "mw": round(v, 1)})
+        except Exception:
+            pass
+
+    # 5. DE 5-day hourly Open-Meteo weather (for 72h price trend + PV planner)
+    w_code, w_body = http_get(
+        "https://api.open-meteo.com/v1/forecast?latitude=51.1657&longitude=10.4515"
+        "&hourly=wind_speed_100m,shortwave_radiation,temperature_2m&wind_speed_unit=ms&timezone=UTC&forecast_days=5"
+    )
+    if w_code == 200 and w_body:
+        try:
+            h = json.loads(w_body).get("hourly", {})
+            times = h.get("time", [])
+            winds = h.get("wind_speed_100m", [])
+            rads = h.get("shortwave_radiation", [])
+            temps = h.get("temperature_2m", [])
+            for i in range(min(len(times), len(winds), len(rads))):
+                dt = datetime.fromisoformat(times[i]).replace(tzinfo=timezone.utc)
+                weather_out.append({
+                    "ts": int(dt.timestamp()),
+                    "w": round(float(winds[i] or 0.0), 1),
+                    "s": round(float(rads[i] or 0.0), 1),
+                    "t": round(float(temps[i] or 10.0), 1) if i < len(temps) else 10.0,
+                })
+        except Exception:
+            pass
+
+    if not prices_out and not gen_out:
+        return None, {"source_id": "de_lu_detail", "status": "ERROR", "zones_updated": 0, "message": "Keine DE-LU Detaildaten"}
+
+    detail = {
+        "generated_at_utc": int(now_utc.timestamp()),
+        "zone": "DE-LU",
+        "prices": prices_out,
+        "generation": gen_out,
+        "flows": flows_out,
+        "installed": installed_out,
+        "weather": weather_out,
+    }
+    return detail, {
+        "source_id": "de_lu_detail",
+        "status": "OK",
+        "zones_updated": 1,
+        "message": f"{len(prices_out)} Preise, {len(gen_out)} Mix-Slots",
+    }
+
+
 def main():
     now_utc = datetime.now(timezone.utc)
     entsoe_key = os.environ.get("ENTSOE_API_KEY", "").strip()
@@ -337,16 +574,19 @@ def main():
     grid_points, grid_health = fetch_open_meteo_wind_solar_grid(now_utc)
     source_health.append(grid_health)
 
+    de_detail, de_health = fetch_de_lu_detail(now_utc)
+    source_health.append(de_health)
+
     snapshot = {
         "meta": {
             "generated_at_utc": int(now_utc.timestamp()),
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.0",
+            "pipeline_version": "1.1",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
         "zones": all_zones,
-        "flows": [],
+        "flows": de_detail["flows"] if de_detail else [],
     }
 
     (OUT_DIR / "world_snapshot.json").write_text(
@@ -360,7 +600,12 @@ def main():
         ),
         encoding="utf-8",
     )
-    print(f"Snapshot generated: {len(all_zones)} live zones, {len(grid_points)} grid points.")
+    if de_detail:
+        (OUT_DIR / "de_lu_detail.json").write_text(
+            json.dumps(de_detail, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    print(f"Snapshot generated: {len(all_zones)} live zones, {len(grid_points)} grid points, de_detail={'OK' if de_detail else 'NONE'}.")
 
 
 if __name__ == "__main__":
