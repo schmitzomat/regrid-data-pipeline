@@ -2142,9 +2142,20 @@ def _parse_num_clean(raw) -> float | None:
 
 def fetch_taiwan_live(now_utc: datetime, prev_tw_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
     """Fetches keyless 10-min live Taiwan generation mix from Taipower Open Data & builds a 24h rolling history."""
-    code, body = http_get("https://service.taipower.com.tw/data/opendata/apply/file/d006001/001.json", timeout=18)
+    code, body = http_get(
+        "https://service.taipower.com.tw/data/opendata/apply/file/d006001/001.json",
+        timeout=28,
+        headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+    )
     if code != 200 or not body:
-        return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+        time.sleep(2.0)
+        code, body = http_get(
+            "https://service.taipower.com.tw/data/opendata/apply/file/d006001/001.json",
+            timeout=28,
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+        )
+    if code != 200 or not body:
+        return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR" if not prev_tw_detail else "PARTIAL", "zones_updated": 0, "message": f"HTTP {code}"}
     try:
         root = json.loads(body.lstrip("\ufeff"))
         rows = root.get("aaData", [])
