@@ -1252,7 +1252,10 @@ def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[d
     (CC BY 4.0) + optional public German gas storage fill level.
     """
     now_ts = int(now_utc.timestamp())
-    if isinstance(prev_exp, dict) and prev_exp.get("years"):
+    has_inflated_cache = isinstance(prev_exp, dict) and any(
+        float(y.get("solar_gw", 0) or 0) > 200.0 for y in prev_exp.get("years", [])
+    )
+    if isinstance(prev_exp, dict) and prev_exp.get("years") and not has_inflated_cache:
         if now_ts - int(prev_exp.get("generated_at_utc", 0)) < 43200:  # 12h TTL
             return prev_exp, {
                 "source_id": "expansion_and_gas",
@@ -1270,6 +1273,7 @@ def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[d
             raw_years = cr.get("time", [])
             pt_list = cr.get("production_types", [])
             buckets_by_year: dict[int, dict[str, float]] = {}
+            excluded_terms = ("gross", "plan", "target", "eeg", "ziel", "capacity")
             for idx, y_raw in enumerate(raw_years):
                 try:
                     y_int = int(str(y_raw)[:4])
@@ -1277,25 +1281,28 @@ def fetch_expansion_and_gas(now_utc: datetime, prev_exp: dict | None) -> tuple[d
                     continue
                 if y_int < 2010 or y_int > cur_year:
                     continue
-                row = buckets_by_year.setdefault(y_int, {
+                row = {
                     "year": y_int, "solar_gw": 0.0, "wind_on_gw": 0.0, "wind_off_gw": 0.0, "battery_gw": 0.0
-                })
+                }
                 for pt in pt_list:
-                    nm = str(pt.get("name", "")).lower()
+                    nm = str(pt.get("name", "")).lower().strip()
+                    if any(term in nm for term in excluded_terms):
+                        continue
                     vals = pt.get("data", [])
                     if idx >= len(vals) or vals[idx] is None:
                         continue
                     v_gw = float(vals[idx])
                     if v_gw <= 0:
                         continue
-                    if "solar" in nm:
-                        row["solar_gw"] = round(row["solar_gw"] + v_gw, 2)
-                    elif "wind offshore" in nm:
-                        row["wind_off_gw"] = round(row["wind_off_gw"] + v_gw, 2)
-                    elif "wind onshore" in nm or nm == "wind":
-                        row["wind_on_gw"] = round(row["wind_on_gw"] + v_gw, 2)
-                    elif "battery" in nm and "capacity" not in nm:
-                        row["battery_gw"] = round(row["battery_gw"] + v_gw, 2)
+                    if (nm == "solar" or (nm.startswith("solar") and "battery" not in nm)):
+                        row["solar_gw"] = round(max(row["solar_gw"], v_gw), 2)
+                    elif nm == "wind offshore" or nm.startswith("wind offshore"):
+                        row["wind_off_gw"] = round(max(row["wind_off_gw"], v_gw), 2)
+                    elif nm == "wind onshore" or nm == "wind" or nm.startswith("wind onshore"):
+                        row["wind_on_gw"] = round(max(row["wind_on_gw"], v_gw), 2)
+                    elif ("battery" in nm and "power" in nm) or ("battery" in nm):
+                        row["battery_gw"] = round(max(row["battery_gw"], v_gw), 2)
+                buckets_by_year[y_int] = row
             years_out = [buckets_by_year[y] for y in sorted(buckets_by_year.keys())]
         except Exception:
             pass
