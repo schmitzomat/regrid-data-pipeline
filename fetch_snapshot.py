@@ -439,18 +439,21 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
     if not api_key:
         return [], None, {"source_id": "us_eia", "status": "SKIPPED", "zones_updated": 0, "message": "Kein EIA_API_KEY Secret gesetzt"}
 
-    start_param = (now_utc - timedelta(hours=38)).strftime("%Y-%m-%dT%H")
+    start_param = (now_utc - timedelta(hours=26)).strftime("%Y-%m-%dT%H")
     resp_facets = "".join(f"&facets[respondent][]={rid}" for rid, _ in US_EIA_REGIONS)
 
-    # 1. Hourly fuel-type generation across US48 + 13 regions (single request, <= 5000 rows)
+    # 1. Hourly fuel-type generation across US48 + 13 regions (single request, <= 3500 rows)
     fuel_url = (
         f"https://api.eia.gov/v2/electricity/rto/fuel-type-data/data/"
         f"?api_key={urllib.parse.quote(api_key)}"
         f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
         f"{resp_facets}"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=5000"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=3500"
     )
-    code, body = http_get(fuel_url, timeout=28)
+    code, body = http_get(fuel_url, timeout=45)
+    if code != 200 or not body:
+        time.sleep(2.0)
+        code, body = http_get(fuel_url, timeout=45)
     if code != 200 or not body:
         return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
 
@@ -463,9 +466,9 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
         f"?api_key={urllib.parse.quote(api_key)}"
         f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
         f"&facets[type][]=D&facets[type][]=DF&facets[type][]=TI{resp_facets}"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=3000"
+        "&sort[0][column]=period&sort[0][direction]=desc&length=2200"
     )
-    d_code, d_body = http_get(dem_url, timeout=24)
+    d_code, d_body = http_get(dem_url, timeout=35)
     if d_code == 200 and d_body:
         try:
             now_s = int(now_utc.timestamp())
@@ -1278,14 +1281,139 @@ def compute_germany_gsi_map(now_utc: datetime, prev_gsi: dict | None) -> tuple[d
         return prev_gsi, {"source_id": "germany_gsi", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
+def fetch_de_national_stats(
+    now_utc: datetime,
+    prev_stats: dict | None,
+    charging_plz: dict | None,
+) -> dict:
+    """
+    Daily-cached Germany-wide transition totals from Bundesnetzagentur MaStR (pageSize=1, zero-key),
+    Energy-Charts monthly storage capacity (GWh) & renewable yearly averages, plus BNetzA charging totals.
+    """
+    now_ts = int(now_utc.timestamp())
+    cur_year = now_utc.year
+    prev_year = cur_year - 1
+    out = dict(prev_stats) if isinstance(prev_stats, dict) else {}
+
+    need_refresh = (
+        not out.get("solar_count")
+        or out.get("battery_capacity_gwh") is None
+        or out.get("ren_share_avg_cur_year") is None
+        or (now_ts - int(out.get("updated_utc", 0)) >= 64800)
+    )
+    if need_refresh:
+        mastr_base = (
+            "https://www.marktstammdatenregister.de/MaStR/Einheit/EinheitJson/"
+            "GetErweiterteOeffentlicheEinheitStromerzeugung?page=1&pageSize=1&filter="
+        )
+        mastr_queries = [
+            ("solar_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2495'"),
+            ("solar_new_cur_year", f"Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2495'~and~Inbetriebnahmedatum%20der%20Einheit~gt~'31.12.{prev_year}'"),
+            ("balcony_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2495'~and~Art%20der%20Solaranlage~eq~'2961'"),
+            ("balcony_new_cur_year", f"Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2495'~and~Art%20der%20Solaranlage~eq~'2961'~and~Inbetriebnahmedatum%20der%20Einheit~gt~'31.12.{prev_year}'"),
+            ("battery_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2496'"),
+            ("battery_new_cur_year", f"Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2496'~and~Inbetriebnahmedatum%20der%20Einheit~gt~'31.12.{prev_year}'"),
+            ("wind_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2497'"),
+            ("wind_new_cur_year", f"Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2497'~and~Inbetriebnahmedatum%20der%20Einheit~gt~'31.12.{prev_year}'"),
+            ("biomass_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2493'"),
+            ("hydro_count", "Betriebs-Status~eq~'35'~and~Energietr%C3%A4ger~eq~'2498'"),
+        ]
+        for field, filt in mastr_queries:
+            mc, mb = http_get(mastr_base + filt, timeout=16)
+            if mc == 200 and mb:
+                try:
+                    tot = int(json.loads(mb).get("Total") or 0)
+                    if tot > 0 or field.endswith("_new_cur_year"):
+                        out[field] = tot
+                except Exception:
+                    pass
+            time.sleep(0.15)
+
+        # Monthly installed capacity deltas & battery storage GWh (CC BY 4.0)
+        ec_mc, ec_mb = http_get("https://api.energy-charts.info/installed_power?country=de&time_step=monthly", timeout=18)
+        if ec_mc == 200 and ec_mb:
+            try:
+                pts = json.loads(ec_mb).get("production_types", [])
+                for pt in pts:
+                    nm = str(pt.get("name", "")).lower().strip()
+                    vals = [float(v) for v in pt.get("data", []) if v is not None]
+                    if not vals:
+                        continue
+                    cur_v = vals[-1]
+                    prev_v = vals[-2] if len(vals) >= 2 else cur_v
+                    delta = round(cur_v - prev_v, 2)
+                    if "battery" in nm and "capacity" in nm:
+                        out["battery_capacity_gwh"] = round(cur_v, 2)
+                        out["battery_capacity_month_delta_gwh"] = delta
+                    elif nm == "solar dc" or nm == "solar":
+                        out["solar_month_delta_gw"] = delta
+                    elif nm == "wind onshore":
+                        out["wind_on_month_delta_gw"] = delta
+                    elif nm == "wind offshore":
+                        out["wind_off_month_delta_gw"] = delta
+                    elif nm == "biomass":
+                        out["biomass_gw"] = round(cur_v, 2)
+            except Exception:
+                pass
+        time.sleep(0.6)
+
+        # Renewable share yearly averages & record day (cur_year & prev_year)
+        for yr, avg_key, include_max in (
+            (cur_year, "ren_share_avg_cur_year", True),
+            (prev_year, "ren_share_avg_prev_year", False),
+        ):
+            if not include_max and out.get(avg_key) is not None and int(out.get("updated_utc", 0)) > 0:
+                continue
+            rc, rb = http_get(f"https://api.energy-charts.info/ren_share_daily_avg?country=de&year={yr}", timeout=18)
+            if rc == 200 and rb:
+                try:
+                    rj = json.loads(rb)
+                    data = rj.get("data", [])
+                    days = rj.get("days", [])
+                    pairs = [(i, float(v)) for i, v in enumerate(data) if v is not None]
+                    if pairs:
+                        out[avg_key] = round(sum(v for _, v in pairs) / len(pairs), 1)
+                        if include_max:
+                            best_i, best_v = max(pairs, key=lambda x: x[1])
+                            out["ren_share_max_day_pct"] = round(best_v, 1)
+                            if best_i < len(days):
+                                out["ren_share_max_day_date"] = str(days[best_i])
+                except Exception:
+                    pass
+            time.sleep(0.6)
+        out["updated_utc"] = now_ts
+
+    # Always aggregate nationwide BNetzA charging infrastructure totals from in-memory charging_plz (0 extra calls!)
+    zips_map = (charging_plz or {}).get("zips", {})
+    if isinstance(zips_map, dict) and zips_map:
+        st_sum = 0
+        pt_sum = 0
+        ac_sum = 0
+        dc_sum = 0
+        for row in zips_map.values():
+            if isinstance(row, list) and len(row) >= 4:
+                st_sum += int(row[0] or 0)
+                pt_sum += int(row[1] or 0)
+                ac_sum += int(row[2] or 0)
+                dc_sum += int(row[3] or 0)
+        if pt_sum > 0:
+            out["charging_stations_de"] = st_sum
+            out["charging_points_de"] = pt_sum
+            out["charging_ac_de"] = ac_sum
+            out["charging_dc_de"] = dc_sum
+    return out
+
+
 def fetch_expansion_and_gas(
     now_utc: datetime,
     prev_exp: dict | None,
     gie_api_key: str = "",
+    charging_plz: dict | None = None,
 ) -> tuple[dict | None, dict]:
     """
     Fetches 1x/day German multi-year installed capacity growth (Solar, Wind, Battery) from Energy-Charts
-    (CC BY 4.0), GIE AGSI+ & ALSI+ gas/LNG storage metrics, and full-year 2025 vs 2026 DE-LU spot records.
+    (CC BY 4.0), GIE AGSI+ & ALSI+ gas/LNG storage metrics, full-year 2025 vs 2026 DE-LU spot records,
+    and nationwide MaStR + BNetzA totals.
     """
     now_ts = int(now_utc.timestamp())
     cur_year = now_utc.year
@@ -1300,6 +1428,13 @@ def fetch_expansion_and_gas(
         and (prev_exp["gas_storage"].get("eu_fill_pct") is not None)
         and (prev_exp["gas_storage"].get("last_year_fill_pct") is not None)
     )
+    prev_de_stats = (prev_exp or {}).get("de_stats") if isinstance(prev_exp, dict) else None
+    has_de_stats = (
+        isinstance(prev_de_stats, dict)
+        and bool(prev_de_stats.get("solar_count"))
+        and (prev_de_stats.get("battery_capacity_gwh") is not None)
+        and bool(prev_de_stats.get("charging_points_de"))
+    )
     if (
         isinstance(prev_exp, dict)
         and prev_exp.get("years")
@@ -1307,13 +1442,14 @@ def fetch_expansion_and_gas(
         and prev_year in prev_records
         and cur_year in prev_records
         and (has_rich_gas or not gie_api_key)
+        and has_de_stats
         and (now_ts - int(prev_exp.get("generated_at_utc", 0)) < 64800)  # 18h TTL
     ):
         return prev_exp, {
             "source_id": "expansion_and_gas",
             "status": "OK",
             "zones_updated": len(prev_exp.get("years", [])),
-            "message": "Ausbau, Gas & Jahresrekorde im 18h-Cache",
+            "message": "Ausbau, Gas, DE-Zahlen & Jahresrekorde im 18h-Cache",
         }
 
     years_out: list[dict] = []
@@ -1490,17 +1626,20 @@ def fetch_expansion_and_gas(
             yearly_records_out.append(cached_rec)
         time.sleep(1.5)
 
+    de_stats = fetch_de_national_stats(now_utc, prev_de_stats, charging_plz)
+
     out = {
         "generated_at_utc": now_ts,
         "years": years_out,
         "gas_storage": gas_info,
         "yearly_records": yearly_records_out,
+        "de_stats": de_stats,
     }
     return out, {
         "source_id": "expansion_and_gas",
         "status": "OK" if years_out else "PARTIAL",
         "zones_updated": len(years_out),
-        "message": f"{len(years_out)} Ausbau-Jahre · Gas {gas_info.get('fill_pct', '--') if gas_info else '--'} %",
+        "message": f"{len(years_out)} Ausbau-Jahre · Gas {gas_info.get('fill_pct', '--') if gas_info else '--'} % · {de_stats.get('solar_count', 0)} PV DE",
     }
 
 
@@ -1724,6 +1863,67 @@ def fetch_energinet_dk_and_elia_be(now_utc: datetime) -> tuple[dict[str, float],
     return dk_co2, be_imb_price, be_sys_imb
 
 
+def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None) -> tuple[float | None, float | None, int]:
+    """
+    Compares latest actual German Wind & Solar generation against Energy-Charts day-ahead forecasts.
+    Returns (wind_dev_mw, solar_dev_mw, ts_utc). Positive = more infeed than forecasted.
+    """
+    prev_w = (prev_events or {}).get("forecast_dev_wind_mw") if isinstance(prev_events, dict) else None
+    prev_s = (prev_events or {}).get("forecast_dev_solar_mw") if isinstance(prev_events, dict) else None
+    prev_ts = int((prev_events or {}).get("forecast_dev_ts", 0) or 0) if isinstance(prev_events, dict) else 0
+    gen = (de_detail or {}).get("gen", []) if isinstance(de_detail, dict) else []
+    if not gen:
+        return prev_w, prev_s, prev_ts
+
+    # Find latest actual slot whose timestamp is <= generated_at (or last slot with load > 0)
+    gen_ts = int((de_detail or {}).get("generated_at_utc", 0) or time.time())
+    cur_slot = None
+    for s in reversed(gen):
+        if int(s.get("ts", 0)) <= gen_ts and float(s.get("lo", 0) or 0) > 100.0:
+            cur_slot = s
+            break
+    if cur_slot is None:
+        return prev_w, prev_s, prev_ts
+
+    act_ts = int(cur_slot["ts"])
+    act_wind = float(cur_slot.get("wo", 0) or 0) + float(cur_slot.get("wf", 0) or 0)
+    act_solar = float(cur_slot.get("so", 0) or 0)
+
+    def _fc_at(prod_type: str) -> float | None:
+        c, b = http_get(
+            f"https://api.energy-charts.info/public_power_forecast?country=de&production_type={prod_type}",
+            timeout=12,
+        )
+        if c != 200 or not b:
+            return None
+        try:
+            rj = json.loads(b)
+            ts_arr = rj.get("unix_seconds", [])
+            vals = rj.get("forecast_values", [])
+            best_dt = 10**9
+            best_v = None
+            for t_val, f_val in zip(ts_arr, vals):
+                if f_val is None:
+                    continue
+                dt = abs(int(t_val) - act_ts)
+                if dt < best_dt and dt <= 3600:
+                    best_dt = dt
+                    best_v = float(f_val)
+            return best_v
+        except Exception:
+            return None
+
+    fc_won = _fc_at("wind_onshore")
+    time.sleep(0.35)
+    fc_woff = _fc_at("wind_offshore")
+    time.sleep(0.35)
+    fc_sol = _fc_at("solar")
+
+    wind_dev = round(act_wind - ((fc_won or 0.0) + (fc_woff or 0.0)), 0) if (fc_won is not None or fc_woff is not None) else prev_w
+    solar_dev = round(act_solar - fc_sol, 0) if fc_sol is not None else prev_s
+    return wind_dev, solar_dev, act_ts
+
+
 def fetch_grid_events(
     now_utc: datetime,
     prev_events: dict | None,
@@ -1734,18 +1934,21 @@ def fetch_grid_events(
     fr_nuc_pct: float | None,
     be_imb_price: float | None,
     be_sys_imb: float | None,
+    de_detail: dict | None = None,
 ) -> tuple[dict | None, dict]:
     """
     2h cached Grid-Nerd events bundle: ENTSO-E A77/A80 plant unavailabilities (DE-LU & FR),
-    compact Netztransparenz daily aggregate (reBAP/Redispatch), Elia BE imbalance & RTE FR nuclear.
+    compact Netztransparenz daily aggregate (reBAP/Redispatch), Elia BE imbalance, RTE FR nuclear & DE forecast deviations.
     """
     now_ts = int(now_utc.timestamp())
+    fc_wind_dev, fc_sol_dev, fc_dev_ts = fetch_de_forecast_deviation(de_detail, prev_events)
+
     if (
         isinstance(prev_events, dict)
         and (now_ts - int(prev_events.get("generated_at_utc", 0)) < 7200)
         and (prev_events.get("outages") or prev_events.get("fr_nuclear_avail_pct") is not None)
     ):
-        # Always freshen live Elia/RTE numbers even during 2h outage cache
+        # Always freshen live Elia/RTE/Forecast deviation numbers even during 2h outage cache
         out = dict(prev_events)
         if fr_nuc_mw is not None:
             out["fr_nuclear_mw"] = fr_nuc_mw
@@ -1755,6 +1958,9 @@ def fetch_grid_events(
             out["be_imbalance_eur_mwh"] = be_imb_price
         if be_sys_imb is not None:
             out["be_system_imbalance_mw"] = be_sys_imb
+        out["forecast_dev_wind_mw"] = fc_wind_dev
+        out["forecast_dev_solar_mw"] = fc_sol_dev
+        out["forecast_dev_ts"] = fc_dev_ts
         return out, {"source_id": "grid_events", "status": "OK", "zones_updated": len(out.get("outages", [])), "message": "Kraftwerks- & Netz-Cache aktiv"}
 
     outages: list[dict] = []
@@ -1887,6 +2093,9 @@ def fetch_grid_events(
         "rebap_eur_mwh": rebap_eur_mwh,
         "rebap_ts": rebap_ts,
         "redispatch_note": redispatch_mw_note,
+        "forecast_dev_wind_mw": fc_wind_dev,
+        "forecast_dev_solar_mw": fc_sol_dev,
+        "forecast_dev_ts": fc_dev_ts,
         "outages": uniq_outages[:10],
     }
     return events_out, {
@@ -2066,6 +2275,8 @@ def main():
     prev_exp = load_prev_json("expansion_and_gas.json")
     prev_events = load_prev_json("grid_events.json")
     prev_charging = load_prev_json("de_charging_plz.json")
+    prev_us_detail = load_prev_json("us_detail.json")
+    prev_de_detail = load_prev_json("de_lu_detail.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -2100,6 +2311,21 @@ def main():
     source_health.append(eu_health)
     all_zones.extend(uk_zones)
     source_health.append(uk_health)
+    if not us_zones and isinstance(prev_snapshot, dict):
+        cached_us = [z for z in prev_snapshot.get("zones", []) if z.get("zone_id") == "US"]
+        if cached_us:
+            us_zones = cached_us
+    if not us_detail and prev_us_detail:
+        us_detail = prev_us_detail
+        if us_health.get("status") != "OK":
+            us_health = {
+                "source_id": "us_eia",
+                "status": "OK",
+                "zones_updated": len(us_detail.get("regions", [])),
+                "message": "US-EIA Cache erhalten (temporäres API-Timeout)",
+            }
+    if not de_detail and prev_de_detail:
+        de_detail = prev_de_detail
     all_zones.extend(us_zones)
     source_health.append(us_health)
     all_zones.extend(oe_zones)
@@ -2140,11 +2366,11 @@ def main():
     trade_de, trade_health = update_trade_balance_de(now_utc, prev_trade)
     source_health.extend([trade_health, gsi_health])
 
-    expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp, gie_key)
+    expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp, gie_key, charging_plz)
     source_health.append(exp_health)
 
     grid_events, events_health = fetch_grid_events(
-        now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb
+        now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb, de_detail
     )
     source_health.extend([events_health, chg_health])
 
@@ -2152,7 +2378,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.6.1",
+            "pipeline_version": "1.6.2",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -2211,7 +2437,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.6.1: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.6.2: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
