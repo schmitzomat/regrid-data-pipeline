@@ -53,6 +53,21 @@ LIFECYCLE_CO2 = {
     "other": 420.0,
 }
 
+# Direct stack/combustion emission factors only (gCO2eq/kWh, matches Co2Calculator.kt!)
+DIRECT_CO2 = {
+    "solar": 0.0,
+    "wind_onshore": 0.0,
+    "wind_offshore": 0.0,
+    "hydro": 0.0,
+    "biomass": 0.0,
+    "nuclear": 0.0,
+    "gas": 370.0,
+    "hard_coal": 760.0,
+    "lignite": 980.0,
+    "oil": 580.0,
+    "other": 350.0,
+}
+
 # ENTSO-E Area EIC codes for major European bidding zones (strictly CC BY 4.0 generation A75!)
 ENTSOE_ZONES = {
     "DE-LU": ("10Y1001A1001A82H", "Deutschland / Luxemburg", "DE"),
@@ -178,7 +193,7 @@ def compute_mix_metrics(gen_mw: dict[str, float]) -> dict:
     )
     cf = ren + max(0.0, gen_mw.get("nuclear", 0.0))
     co2_life = sum(max(0.0, v) * LIFECYCLE_CO2.get(k, 400.0) for k, v in gen_mw.items()) / total
-    co2_direct = co2_life * 0.86
+    co2_direct = sum(max(0.0, v) * DIRECT_CO2.get(k, 350.0) for k, v in gen_mw.items()) / total
     out = {
         "co2_lifecycle": round(co2_life, 1),
         "co2_direct": round(co2_direct, 1),
@@ -439,60 +454,88 @@ def fetch_us_eia_live_and_detail(api_key: str, now_utc: datetime) -> tuple[list[
     if not api_key:
         return [], None, {"source_id": "us_eia", "status": "SKIPPED", "zones_updated": 0, "message": "Kein EIA_API_KEY Secret gesetzt"}
 
-    start_param = (now_utc - timedelta(hours=26)).strftime("%Y-%m-%dT%H")
-    resp_facets = "".join(f"&facets[respondent][]={rid}" for rid, _ in US_EIA_REGIONS)
+    start_param = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H")
 
-    # 1. Hourly fuel-type generation across US48 + 13 regions (single request, <= 3500 rows)
-    fuel_url = (
-        f"https://api.eia.gov/v2/electricity/rto/fuel-type-data/data/"
-        f"?api_key={urllib.parse.quote(api_key)}"
-        f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
-        f"{resp_facets}"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=3500"
-    )
-    code, body = http_get(fuel_url, timeout=45)
-    if code != 200 or not body:
-        time.sleep(2.0)
-        code, body = http_get(fuel_url, timeout=45)
-    if code != 200 or not body:
-        return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
+    # 1. Split US-EIA into US48 (tiny & ultra-fast) + 2 compact batches of 6-7 regions to avoid HTTP 504 gateway timeouts!
+    def _fetch_eia_batch(endpoint: str, rids: list[str], extra_facets: str, length: int, timeout_s: int) -> tuple[int, list[dict]]:
+        facets = "".join(f"&facets[respondent][]={rid}" for rid in rids)
+        url = (
+            f"https://api.eia.gov/v2/electricity/rto/{endpoint}/data/"
+            f"?api_key={urllib.parse.quote(api_key)}"
+            f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
+            f"{extra_facets}{facets}&sort[0][column]=period&sort[0][direction]=desc&length={length}"
+        )
+        c, b = http_get(url, timeout=timeout_s)
+        if c != 200 or not b:
+            time.sleep(1.5)
+            c, b = http_get(url, timeout=timeout_s)
+        if c == 200 and b:
+            try:
+                return c, json.loads(b).get("response", {}).get("data", [])
+            except Exception:
+                return c, []
+        return c, []
 
-    # 2. Regional demand (D), 24h demand forecast (DF) & total interchange (TI) in 1 compact request!
+    batches = [
+        ["US48"],
+        [r for r, _ in US_EIA_REGIONS[1:7]],
+        [r for r, _ in US_EIA_REGIONS[7:]],
+    ]
+    rows: list[dict] = []
+    last_err_code = 0
+    for b_idx, b_rids in enumerate(batches):
+        if not b_rids:
+            continue
+        bc, b_rows = _fetch_eia_batch("fuel-type-data", b_rids, "", 450 if b_idx == 0 else 1800, 25 if b_idx == 0 else 32)
+        if b_rows:
+            rows.extend(b_rows)
+        elif bc != 200:
+            last_err_code = bc
+        time.sleep(0.3)
+
+    if not rows:
+        return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {last_err_code or -1}"}
+
+    # 2. Regional demand (D), 24h demand forecast (DF) & total interchange (TI)
     demand_by_region_ts: dict[str, dict[int, float]] = {}
     forecast_by_region: dict[str, list[list]] = {}
     interchange_by_region_ts: dict[str, dict[int, float]] = {}
-    dem_url = (
-        f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
-        f"?api_key={urllib.parse.quote(api_key)}"
-        f"&frequency=hourly&data[0]=value&start={urllib.parse.quote(start_param)}"
-        f"&facets[type][]=D&facets[type][]=DF&facets[type][]=TI{resp_facets}"
-        "&sort[0][column]=period&sort[0][direction]=desc&length=2200"
-    )
-    d_code, d_body = http_get(dem_url, timeout=35)
-    if d_code == 200 and d_body:
-        try:
-            now_s = int(now_utc.timestamp())
-            tmp_fc: dict[str, dict[int, float]] = {}
-            for r in json.loads(d_body).get("response", {}).get("data", []):
-                rid = str(r.get("respondent", "")).upper()
-                tp = str(r.get("type", "")).upper()
-                ts = _parse_eia_period_utc(str(r.get("period", "")))
-                val = float(r.get("value") or 0.0)
-                if not rid or not ts:
-                    continue
-                if tp == "D" and val > 0:
-                    demand_by_region_ts.setdefault(rid, {})[ts] = val
-                elif tp == "TI":
-                    interchange_by_region_ts.setdefault(rid, {})[ts] = val
-                elif tp == "DF" and ts >= now_s - 3600 and val > 0:
-                    tmp_fc.setdefault(rid, {})[ts] = round(val, 1)
-            for rid, fdict in tmp_fc.items():
-                forecast_by_region[rid] = [[t, fdict[t]] for t in sorted(fdict.keys())[:24]]
-        except Exception:
-            pass
+    dem_rows: list[dict] = []
+    for b_idx, b_rids in enumerate(batches):
+        if not b_rids:
+            continue
+        _, dr = _fetch_eia_batch(
+            "region-data",
+            b_rids,
+            "&facets[type][]=D&facets[type][]=DF&facets[type][]=TI",
+            300 if b_idx == 0 else 1300,
+            22 if b_idx == 0 else 28,
+        )
+        dem_rows.extend(dr)
+        time.sleep(0.25)
 
     try:
-        rows = json.loads(body).get("response", {}).get("data", [])
+        now_s = int(now_utc.timestamp())
+        tmp_fc: dict[str, dict[int, float]] = {}
+        for r in dem_rows:
+            rid = str(r.get("respondent", "")).upper()
+            tp = str(r.get("type", "")).upper()
+            ts = _parse_eia_period_utc(str(r.get("period", "")))
+            val = float(r.get("value") or 0.0)
+            if not rid or not ts:
+                continue
+            if tp == "D" and val > 0:
+                demand_by_region_ts.setdefault(rid, {})[ts] = val
+            elif tp == "TI":
+                interchange_by_region_ts.setdefault(rid, {})[ts] = val
+            elif tp == "DF" and ts >= now_s - 3600 and val > 0:
+                tmp_fc.setdefault(rid, {})[ts] = round(val, 1)
+        for rid, fdict in tmp_fc.items():
+            forecast_by_region[rid] = [[t, fdict[t]] for t in sorted(fdict.keys())[:24]]
+    except Exception:
+        pass
+
+    try:
         if not rows:
             return [], None, {"source_id": "us_eia", "status": "ERROR", "zones_updated": 0, "message": "Keine EIA-Zeilen"}
 
@@ -1429,11 +1472,13 @@ def fetch_expansion_and_gas(
         and (prev_exp["gas_storage"].get("last_year_fill_pct") is not None)
     )
     prev_de_stats = (prev_exp or {}).get("de_stats") if isinstance(prev_exp, dict) else None
+    has_buggy_dc = isinstance(prev_de_stats, dict) and int(prev_de_stats.get("charging_dc_de", 0) or 0) > int(prev_de_stats.get("charging_ac_de", 0) or 0)
     has_de_stats = (
         isinstance(prev_de_stats, dict)
         and bool(prev_de_stats.get("solar_count"))
         and (prev_de_stats.get("battery_capacity_gwh") is not None)
         and bool(prev_de_stats.get("charging_points_de"))
+        and not has_buggy_dc
     )
     if (
         isinstance(prev_exp, dict)
@@ -1906,7 +1951,7 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
                 if f_val is None:
                     continue
                 dt = abs(int(t_val) - act_ts)
-                if dt < best_dt and dt <= 3600:
+                if dt < best_dt and dt <= 7200:
                     best_dt = dt
                     best_v = float(f_val)
             return best_v
@@ -1934,14 +1979,14 @@ def fetch_grid_events(
     fr_nuc_pct: float | None,
     be_imb_price: float | None,
     be_sys_imb: float | None,
-    de_detail: dict | None = None,
+    fc_dev: tuple[float | None, float | None, int] = (None, None, 0),
 ) -> tuple[dict | None, dict]:
     """
     2h cached Grid-Nerd events bundle: ENTSO-E A77/A80 plant unavailabilities (DE-LU & FR),
     compact Netztransparenz daily aggregate (reBAP/Redispatch), Elia BE imbalance, RTE FR nuclear & DE forecast deviations.
     """
     now_ts = int(now_utc.timestamp())
-    fc_wind_dev, fc_sol_dev, fc_dev_ts = fetch_de_forecast_deviation(de_detail, prev_events)
+    fc_wind_dev, fc_sol_dev, fc_dev_ts = fc_dev
 
     if (
         isinstance(prev_events, dict)
@@ -2106,19 +2151,41 @@ def fetch_grid_events(
     }
 
 
+def _norm_kreis_key(raw: str) -> str:
+    """Normalizes BNetzA 'Kreis/kreisfreie Stadt' and germany_districts.json names into matching keys."""
+    s = (raw or "").strip().lower()
+    is_city = any(tok in s for tok in ("kreisfreie stadt", "stadtkreis", "städte", " city", "stadtverband"))
+    for pfx in ("kreisfreie stadt ", "stadtkreis ", "landkreis ", "städteregion ", "regionalverband "):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    if s.startswith("kreis ") and "bergstraße" not in s:
+        s = s[6:]
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = s.replace("städte", "").replace(" city", "")
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        s = s.replace(a, b)
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return f"{s}_stadt" if is_city and s else s
+
+
 def fetch_de_charging_plz(now_utc: datetime, prev_charging: dict | None) -> tuple[dict | None, dict]:
     """
-    7-day TTL aggregator of official Bundesnetzagentur Ladesäulenregister (DL-DE-BY-2.0) by 5-digit PLZ.
-    Produces a compact zip->[stations, points, ac, dc, maxKw, topOperator] index (~220 KB).
+    7-day TTL aggregator of official Bundesnetzagentur Ladesäulenregister (DL-DE-BY-2.0)
+    by 5-digit PLZ AND by Landkreis/kreisfreie Stadt (schema_version=2 fixes AC vs DC type check).
     """
     now_ts = int(now_utc.timestamp())
-    if isinstance(prev_charging, dict) and prev_charging.get("zips"):
+    if (
+        isinstance(prev_charging, dict)
+        and prev_charging.get("schema_version") == 2
+        and prev_charging.get("zips")
+        and prev_charging.get("districts")
+    ):
         if now_ts - int(prev_charging.get("generated_at_utc", 0)) < 604800:  # 7 days
             return prev_charging, {
                 "source_id": "charging_plz",
                 "status": "OK",
                 "zones_updated": len(prev_charging["zips"]),
-                "message": "BNetzA Ladesäulen-Index (7-Tage-Cache)",
+                "message": "BNetzA Ladesäulen-Index (PLZ & Kreise, 7-Tage-Cache)",
             }
     try:
         sc, sb = http_get("https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/start.html", timeout=14)
@@ -2149,11 +2216,18 @@ def fetch_de_charging_plz(now_utc: datetime, prev_charging: dict | None) -> tupl
         col_pts = headers.index("Anzahl Ladepunkte") if "Anzahl Ladepunkte" in headers else 5
         col_kw = headers.index("Nennleistung Ladeeinrichtung [kW]") if "Nennleistung Ladeeinrichtung [kW]" in headers else 6
         col_zip = headers.index("Postleitzahl") if "Postleitzahl" in headers else 11
+        col_city = headers.index("Ort") if "Ort" in headers else 12
+        col_kreis = next((i for i, h in enumerate(headers) if "Kreis" in h), 13)
 
         agg: dict[str, list] = {}
         ops: dict[str, Counter] = {}
+        city_counts: dict[str, Counter] = {}
+        d_agg: dict[str, list] = {}
+        d_ops: dict[str, Counter] = {}
+        d_zips: dict[str, set[str]] = {}
+
         for row in reader:
-            if len(row) <= max(col_op, col_status, col_type, col_pts, col_kw, col_zip):
+            if len(row) <= max(col_op, col_status, col_type, col_pts, col_kw, col_zip, col_city, col_kreis):
                 continue
             status = row[col_status].strip().lower()
             if status and "betrieb" not in status:
@@ -2169,8 +2243,12 @@ def fetch_de_charging_plz(now_utc: datetime, prev_charging: dict | None) -> tupl
                 kw = float(row[col_kw].replace(",", ".") or 0.0)
             except Exception:
                 kw = 0.0
-            is_dc = "schnell" in row[col_type].lower() or kw >= 44.0
+            # Strictly trust official BNetzA type ("Schnellladeeinrichtung" vs "Normalladeeinrichtung")!
+            # Using sum-kW >= 44 wrongly tagged twin 2x22kW AC stations as DC!
+            is_dc = "schnell" in row[col_type].lower()
             op = row[col_op].strip()[:28]
+            city = row[col_city].strip()[:26]
+            kreis_key = _norm_kreis_key(row[col_kreis])
 
             st = agg.setdefault(plz, [0, 0, 0, 0, 0])
             st[0] += 1
@@ -2182,22 +2260,51 @@ def fetch_de_charging_plz(now_utc: datetime, prev_charging: dict | None) -> tupl
             st[4] = max(st[4], int(round(kw)))
             if op:
                 ops.setdefault(plz, Counter())[op] += 1
+            if city:
+                city_counts.setdefault(plz, Counter())[city] += 1
+
+            if kreis_key:
+                dst = d_agg.setdefault(kreis_key, [0, 0, 0, 0, 0])
+                dst[0] += 1
+                dst[1] += pts
+                if is_dc:
+                    dst[3] += pts
+                else:
+                    dst[2] += pts
+                dst[4] = max(dst[4], int(round(kw)))
+                if op:
+                    d_ops.setdefault(kreis_key, Counter())[op] += 1
+                d_zips.setdefault(kreis_key, set()).add(plz)
 
         zips_out = {}
         for plz, st in agg.items():
             top_op = ops[plz].most_common(1)[0][0] if plz in ops and ops[plz] else ""
-            zips_out[plz] = [st[0], st[1], st[2], st[3], st[4], top_op]
+            top_city = city_counts[plz].most_common(1)[0][0] if plz in city_counts and city_counts[plz] else ""
+            zips_out[plz] = [st[0], st[1], st[2], st[3], st[4], top_op, top_city]
+
+        districts_out = {}
+        for kk, st in d_agg.items():
+            top_op = d_ops[kk].most_common(1)[0][0] if kk in d_ops and d_ops[kk] else ""
+            districts_out[kk] = [st[0], st[1], st[2], st[3], st[4], top_op]
+
+        district_zips_out = {}
+        for kk, pset in d_zips.items():
+            ordered = sorted(pset, key=lambda z: agg[z][1], reverse=True)
+            district_zips_out[kk] = [f"{z}:{zips_out[z][6]}" for z in ordered]
 
         out = {
+            "schema_version": 2,
             "generated_at_utc": now_ts,
             "source": "Bundesnetzagentur Ladesäulenregister (DL-DE-BY-2.0)",
             "zips": zips_out,
+            "districts": districts_out,
+            "district_zips": district_zips_out,
         }
         return out, {
             "source_id": "charging_plz",
             "status": "OK",
             "zones_updated": len(zips_out),
-            "message": f"{len(zips_out)} PLZs im Ladesäulen-Index",
+            "message": f"{len(zips_out)} PLZs & {len(districts_out)} Kreise im Ladesäulen-Index",
         }
     except Exception as e:
         return prev_charging, {
@@ -2347,6 +2454,9 @@ def main():
     all_zones = list(by_id.values())
     existing_ids = {z["zone_id"] for z in all_zones}
 
+    # Fetch DE live forecast deviation BEFORE the heavy sequential Energy-Charts batch (prevents HTTP 429)
+    fc_dev = fetch_de_forecast_deviation(de_detail, prev_events)
+
     # Sequential Energy-Charts consumers + GIE/outages in parallel with ec_fallback
     ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc, prev_snapshot)
     all_zones.extend(ec_zones)
@@ -2370,7 +2480,7 @@ def main():
     source_health.append(exp_health)
 
     grid_events, events_health = fetch_grid_events(
-        now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb, de_detail
+        now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb, fc_dev
     )
     source_health.extend([events_health, chg_health])
 
@@ -2378,7 +2488,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.6.2",
+            "pipeline_version": "1.6.3",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -2437,7 +2547,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.6.2: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.6.3: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
