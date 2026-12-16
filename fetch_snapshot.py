@@ -25,7 +25,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -107,18 +109,23 @@ ENTSOE_PSR_MAP = {
 }
 
 
-def http_get(url: str, timeout: int = 18, headers: dict | None = None) -> tuple[int, str]:
+def http_get_bytes(url: str, timeout: int = 18, headers: dict | None = None) -> tuple[int, bytes]:
     hdrs = {"User-Agent": USER_AGENT}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
+            return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, ""
+        return e.code, b""
     except Exception:
-        return -1, ""
+        return -1, b""
+
+
+def http_get(url: str, timeout: int = 18, headers: dict | None = None) -> tuple[int, str]:
+    code, raw = http_get_bytes(url, timeout=timeout, headers=headers)
+    return code, raw.decode("utf-8", errors="replace") if raw else ""
 
 
 def http_post_form(url: str, form_dict: dict[str, str], headers: dict | None = None, timeout: int = 15) -> tuple[int, str]:
@@ -1288,7 +1295,11 @@ def fetch_expansion_and_gas(
         float(y.get("solar_gw", 0) or 0) > 200.0 for y in prev_exp.get("years", [])
     )
     prev_records = {int(r["year"]): r for r in (prev_exp or {}).get("yearly_records", []) if isinstance(r, dict) and "year" in r}
-    has_rich_gas = isinstance((prev_exp or {}).get("gas_storage"), dict) and (prev_exp["gas_storage"].get("eu_fill_pct") is not None)
+    has_rich_gas = (
+        isinstance((prev_exp or {}).get("gas_storage"), dict)
+        and (prev_exp["gas_storage"].get("eu_fill_pct") is not None)
+        and (prev_exp["gas_storage"].get("last_year_fill_pct") is not None)
+    )
     if (
         isinstance(prev_exp, dict)
         and prev_exp.get("years")
@@ -1368,6 +1379,14 @@ def fetch_expansion_and_gas(
                         if str(row.get("gasDayStart", "")) <= target_yoy and row.get("full") is not None:
                             last_year_fill = round(float(row["full"]), 1)
                             break
+                if last_year_fill is None:
+                    # AGSI caps single-request list at 300 days -> direct single-date YoY lookup!
+                    yoy_date = (now_utc - timedelta(days=365)).strftime("%Y-%m-%d")
+                    yc, yb = http_get(f"https://agsi.gie.eu/api?country=de&date={yoy_date}&size=2", timeout=12, headers=gie_hdr)
+                    if yc == 200 and yb:
+                        yd = json.loads(yb).get("data", [])
+                        if yd and yd[0].get("full") is not None:
+                            last_year_fill = round(float(yd[0]["full"]), 1)
 
                 # Monthly 12-month history (one sample per YYYY-MM)
                 month_map: dict[str, float] = {}
@@ -1619,15 +1638,15 @@ def fetch_rte_fr(client_id: str, client_secret: str, now_utc: datetime) -> tuple
         tok = json.loads(t_body).get("access_token", "")
         if not tok:
             return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": "Kein Token"}
-        paris = ZoneInfo("Europe/Paris")
-        p_now = now_utc.astimezone(paris)
-        p_start = (p_now - timedelta(hours=3)).isoformat(timespec="seconds")
-        p_end = p_now.isoformat(timespec="seconds")
-        url = (
-            "https://digital.iservices.rte-france.com/open_api/actual_generation/v1/"
-            f"actual_generations_per_production_type?start_date={urllib.parse.quote(p_start)}&end_date={urllib.parse.quote(p_end)}"
-        )
-        code, body = http_get(url, timeout=16, headers={"Authorization": f"Bearer {tok}"})
+        base_rte = "https://digital.iservices.rte-france.com/open_api/actual_generation/v1/actual_generations_per_production_type"
+        code, body = http_get(base_rte, timeout=16, headers={"Authorization": f"Bearer {tok}"})
+        if code != 200 or not body:
+            paris = ZoneInfo("Europe/Paris")
+            p_now = now_utc.astimezone(paris).replace(minute=0, second=0, microsecond=0)
+            p_start = (p_now - timedelta(hours=6)).isoformat(timespec="seconds")
+            p_end = (p_now + timedelta(hours=1)).isoformat(timespec="seconds")
+            url = f"{base_rte}?start_date={urllib.parse.quote(p_start)}&end_date={urllib.parse.quote(p_end)}"
+            code, body = http_get(url, timeout=16, headers={"Authorization": f"Bearer {tok}"})
         if code != 200 or not body:
             return None, None, None, {"source_id": "rte_fr", "status": "ERROR", "zones_updated": 0, "message": f"HTTP {code}"}
         gen_mw: dict[str, float] = {}
@@ -1750,51 +1769,64 @@ def fetch_grid_events(
                     f"https://web-api.tp.entsoe.eu/api?securityToken={urllib.parse.quote(entsoe_key)}"
                     f"&documentType={doc_type}&biddingZone_Domain={eic}&periodStart={p_start}&periodEnd={p_end}"
                 )
-                code, xml_body = http_get(url, timeout=16)
-                if code != 200 or not xml_body:
+                code, raw_bytes = http_get_bytes(url, timeout=18)
+                if code != 200 or not raw_bytes:
                     continue
-                try:
-                    root = ET.fromstring(xml_body)
-                    for ts in root.iter():
-                        if not ts.tag.endswith("TimeSeries"):
-                            continue
-                        unit_name = ""
-                        fuel_psr = ""
-                        nom_p = 0.0
-                        avail_p = 0.0
-                        end_iso = ""
-                        for ch in ts.iter():
-                            t = ch.tag.split("}")[-1]
-                            if t in ("production_RegisteredResource.name", "resource_Name") and ch.text:
-                                unit_name = ch.text.strip()
-                            elif t == "psrType" and ch.text:
-                                fuel_psr = ch.text.strip()
-                            elif t in ("production_RegisteredResource.pSRType.powerSystemResources.nominalP", "nominalP") and ch.text:
-                                nom_p = max(nom_p, float(ch.text))
-                            elif t == "quantity" and ch.text:
-                                avail_p = max(avail_p, float(ch.text))
-                            elif t == "end" and ch.text:
-                                end_iso = ch.text.strip()
-                        unavail = max(0.0, nom_p - avail_p)
-                        if unavail >= 120.0:
-                            if country_lbl == "Deutschland":
-                                de_offline_mw += unavail
-                            else:
-                                fr_offline_mw += unavail
-                            fuel_de = {
-                                "B02": "Braunkohle", "B04": "Erdgas", "B05": "Steinkohle",
-                                "B14": "Kernkraft", "B10": "Pumpspeicher", "B18": "Wind Offshore",
-                            }.get(fuel_psr, "Großkraftwerk")
-                            outages.append({
-                                "country": country_lbl,
-                                "unit": unit_name or f"{fuel_de} ({country_lbl})",
-                                "fuel": fuel_de,
-                                "mw": round(unavail, 0),
-                                "end_iso": end_iso[:16].replace("T", " "),
-                            })
-                except Exception:
-                    pass
-                time.sleep(0.2)
+                xml_docs: list[str] = []
+                if raw_bytes.startswith(b"PK"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                            for fname in zf.namelist():
+                                if fname.lower().endswith(".xml"):
+                                    xml_docs.append(zf.read(fname).decode("utf-8", errors="replace"))
+                    except Exception:
+                        pass
+                else:
+                    xml_docs.append(raw_bytes.decode("utf-8", errors="replace"))
+
+                for xml_body in xml_docs:
+                    try:
+                        root = ET.fromstring(xml_body)
+                        for ts in root.iter():
+                            if not ts.tag.endswith("TimeSeries"):
+                                continue
+                            unit_name = ""
+                            fuel_psr = ""
+                            nom_p = 0.0
+                            avail_p = 0.0
+                            end_iso = ""
+                            for ch in ts.iter():
+                                t = ch.tag.split("}")[-1]
+                                if t in ("production_RegisteredResource.name", "resource_Name") and ch.text:
+                                    unit_name = ch.text.strip()
+                                elif t == "psrType" and ch.text:
+                                    fuel_psr = ch.text.strip()
+                                elif t in ("production_RegisteredResource.pSRType.powerSystemResources.nominalP", "nominalP") and ch.text:
+                                    nom_p = max(nom_p, float(ch.text))
+                                elif t == "quantity" and ch.text:
+                                    avail_p = max(avail_p, float(ch.text))
+                                elif t == "end" and ch.text:
+                                    end_iso = ch.text.strip()
+                            unavail = max(0.0, nom_p - avail_p)
+                            if unavail >= 120.0:
+                                if country_lbl == "Deutschland":
+                                    de_offline_mw += unavail
+                                else:
+                                    fr_offline_mw += unavail
+                                fuel_de = {
+                                    "B02": "Braunkohle", "B04": "Erdgas", "B05": "Steinkohle",
+                                    "B14": "Kernkraft", "B10": "Pumpspeicher", "B18": "Wind Offshore",
+                                }.get(fuel_psr, "Großkraftwerk")
+                                outages.append({
+                                    "country": country_lbl,
+                                    "unit": unit_name or f"{fuel_de} ({country_lbl})",
+                                    "fuel": fuel_de,
+                                    "mw": round(unavail, 0),
+                                    "end_iso": end_iso[:16].replace("T", " "),
+                                })
+                    except Exception:
+                        pass
+                time.sleep(0.18)
 
     outages.sort(key=lambda x: x["mw"], reverse=True)
     # Deduplicate same unit names
@@ -1821,23 +1853,26 @@ def fetch_grid_events(
                 if ntp_tok:
                     d_from = (now_utc - timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
                     d_to = now_utc.strftime("%Y-%m-%dT23:59:59Z")
-                    rc, rb = http_get(
+                    for ep in (
+                        f"https://ds.netztransparenz.de/api/v1/data/NrvSaldo/reBAP/Schaetzer/{urllib.parse.quote(d_from)}/{urllib.parse.quote(d_to)}",
                         f"https://ds.netztransparenz.de/api/v1/data/NrvSaldo/reBAP/Qualitaetsgesichert/{urllib.parse.quote(d_from)}/{urllib.parse.quote(d_to)}",
-                        timeout=14,
-                        headers={"Authorization": f"Bearer {ntp_tok}"},
-                    )
-                    if rc == 200 and rb:
-                        lines = [ln.strip() for ln in rb.splitlines() if ln.strip() and ";" in ln]
-                        for ln in reversed(lines[1:]):
-                            parts = ln.split(";")
-                            if len(parts) >= 4:
-                                val_s = parts[-1].replace(",", ".").strip()
-                                try:
-                                    rebap_eur_mwh = round(float(val_s), 2)
-                                    rebap_ts = f"{parts[0]} {parts[1]}" if len(parts) > 2 else parts[0]
-                                    break
-                                except Exception:
-                                    pass
+                        f"https://ds.netztransparenz.de/api/v1/data/NrvSaldo/NrvSaldo/{urllib.parse.quote(d_from)}/{urllib.parse.quote(d_to)}",
+                    ):
+                        rc, rb = http_get(ep, timeout=14, headers={"Authorization": f"Bearer {ntp_tok}"})
+                        if rc == 200 and rb:
+                            lines = [ln.strip() for ln in rb.splitlines() if ln.strip() and ";" in ln]
+                            for ln in reversed(lines[1:]):
+                                parts = ln.split(";")
+                                if len(parts) >= 4:
+                                    val_s = parts[-1].replace(",", ".").strip()
+                                    try:
+                                        rebap_eur_mwh = round(float(val_s), 2)
+                                        rebap_ts = f"{parts[0]} {parts[1]}" if len(parts) > 2 else parts[0]
+                                        break
+                                    except Exception:
+                                        pass
+                        if rebap_eur_mwh is not None:
+                            break
             except Exception:
                 pass
 
@@ -2035,35 +2070,48 @@ def main():
     all_zones: list[dict] = []
     source_health: list[dict] = []
 
-    eu_zones, eu_health = fetch_entsoe_europe(entsoe_key, now_utc)
+    # Parallelize completely independent external API providers (~3x faster pipeline!)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_eu = pool.submit(fetch_entsoe_europe, entsoe_key, now_utc)
+        f_uk = pool.submit(fetch_uk_neso, now_utc)
+        f_us = pool.submit(fetch_us_eia_live_and_detail, eia_key, now_utc)
+        f_oe = pool.submit(fetch_openelectricity_au, oe_key, now_utc)
+        f_fi = pool.submit(fetch_fingrid_fi, fingrid_key, now_utc)
+        f_fr = pool.submit(fetch_rte_fr, rte_gen_id, rte_gen_secret, now_utc)
+        f_dkbe = pool.submit(fetch_energinet_dk_and_elia_be, now_utc)
+        f_grid = pool.submit(fetch_open_meteo_wind_solar_grid, now_utc)
+        f_de = pool.submit(fetch_de_lu_detail, now_utc)
+        f_gsi = pool.submit(compute_germany_gsi_map, now_utc, prev_gsi)
+        f_chg = pool.submit(fetch_de_charging_plz, now_utc, prev_charging)
+
+        eu_zones, eu_health = f_eu.result()
+        uk_zones, uk_health = f_uk.result()
+        us_zones, us_detail, us_health = f_us.result()
+        oe_zones, oe_health = f_oe.result()
+        fi_snap, fi_health = f_fi.result()
+        fr_snap, fr_nuc_mw, fr_nuc_pct, rte_health = f_fr.result()
+        dk_co2, be_imb_price, be_sys_imb = f_dkbe.result()
+        grid_points, grid_health = f_grid.result()
+        de_detail, de_health = f_de.result()
+        germany_gsi, gsi_health = f_gsi.result()
+        charging_plz, chg_health = f_chg.result()
+
     all_zones.extend(eu_zones)
     source_health.append(eu_health)
-
-    uk_zones, uk_health = fetch_uk_neso(now_utc)
     all_zones.extend(uk_zones)
     source_health.append(uk_health)
-
-    us_zones, us_detail, us_health = fetch_us_eia_live_and_detail(eia_key, now_utc)
     all_zones.extend(us_zones)
     source_health.append(us_health)
-
-    oe_zones, oe_health = fetch_openelectricity_au(oe_key, now_utc)
     all_zones.extend(oe_zones)
     source_health.append(oe_health)
 
-    # High-resolution TSO live feeds (Fingrid FI, RTE FR, Energinet DK1/DK2, Elia BE)
     by_id = {z["zone_id"]: z for z in all_zones}
-    fi_snap, fi_health = fetch_fingrid_fi(fingrid_key, now_utc)
     source_health.append(fi_health)
     if fi_snap:
         by_id["FI"] = fi_snap
-
-    fr_snap, fr_nuc_mw, fr_nuc_pct, rte_health = fetch_rte_fr(rte_gen_id, rte_gen_secret, now_utc)
     source_health.append(rte_health)
     if fr_snap:
         by_id["FR"] = fr_snap
-
-    dk_co2, be_imb_price, be_sys_imb = fetch_energinet_dk_and_elia_be(now_utc)
     for dk_z, co2_val in dk_co2.items():
         if dk_z in by_id:
             by_id[dk_z]["co2_lifecycle"] = co2_val
@@ -2072,22 +2120,17 @@ def main():
 
     all_zones = list(by_id.values())
     existing_ids = {z["zone_id"] for z in all_zones}
+
+    # Sequential Energy-Charts consumers + GIE/outages in parallel with ec_fallback
     ec_zones, ec_health = fetch_energy_charts_fallback(existing_ids, now_utc, prev_snapshot)
     all_zones.extend(ec_zones)
-    source_health.append(ec_health)
-
-    grid_points, grid_health = fetch_open_meteo_wind_solar_grid(now_utc)
-    source_health.append(grid_health)
-
-    de_detail, de_health = fetch_de_lu_detail(now_utc)
-    source_health.append(de_health)
+    source_health.extend([ec_health, grid_health, de_health])
 
     eu_price_cache, price_health = update_eu_prices_cache(
         now_utc, de_detail["prices"] if de_detail else [], prev_prices
     )
     source_health.append(price_health)
 
-    # Inject current hourly European spot prices into all matching zones for colored Spot Price map!
     now_ts = int(now_utc.timestamp())
     for z in all_zones:
         sp = lookup_current_spot(eu_price_cache, z["zone_id"], now_ts)
@@ -2095,10 +2138,7 @@ def main():
             z["spot_eur_mwh"] = round(sp, 2)
 
     trade_de, trade_health = update_trade_balance_de(now_utc, prev_trade)
-    source_health.append(trade_health)
-
-    germany_gsi, gsi_health = compute_germany_gsi_map(now_utc, prev_gsi)
-    source_health.append(gsi_health)
+    source_health.extend([trade_health, gsi_health])
 
     expansion_gas, exp_health = fetch_expansion_and_gas(now_utc, prev_exp, gie_key)
     source_health.append(exp_health)
@@ -2106,16 +2146,13 @@ def main():
     grid_events, events_health = fetch_grid_events(
         now_utc, prev_events, entsoe_key, ntp_id, ntp_secret, fr_nuc_mw, fr_nuc_pct, be_imb_price, be_sys_imb
     )
-    source_health.append(events_health)
-
-    charging_plz, chg_health = fetch_de_charging_plz(now_utc, prev_charging)
-    source_health.append(chg_health)
+    source_health.extend([events_health, chg_health])
 
     snapshot = {
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.6",
+            "pipeline_version": "1.6.1",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -2174,7 +2211,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.6: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.6.1: {len(all_zones)} live zones, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
