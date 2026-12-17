@@ -39,10 +39,21 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 22,
-    "version_name": "1.14.2",
+    "version_code": 23,
+    "version_name": "1.14.3",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 23,
+            "name": "1.14.3",
+            "date": "2026-12-17",
+            "notes": [
+                "Karten-Ranking merkt sich beim Zurückgehen jetzt exakt deinen Tab, Filter & die Zonen-Ansicht",
+                "Sauberes Ranking mit dynamischer Platz-Nummer (#1, #2, …) ohne leere Länder-Zeilen + ct/kWh & €/MWh Anzeige",
+                "Weltweite Live-Börsenpreise für Australien (NEM), Neuseeland & Kanada (Ontario) direkt im Welt-Ranking",
+                "Automatisches Update-Popup beim App-Start & direkter APK-Download-Button in den Einstellungen",
+            ],
+        },
         {
             "code": 22,
             "name": "1.14.2",
@@ -1420,6 +1431,41 @@ def lookup_current_spot(price_cache: dict, zone_id: str, now_ts: int) -> float |
             best_dt = dt
             best_spot = float(pair[1])
     return best_spot
+
+
+def extract_non_eu_eur_spot(detail_obj: dict | None, fx_eur: dict, now_ts: int) -> float | None:
+    if not isinstance(detail_obj, dict):
+        return None
+    fallback_rates = {"AUD": 1.65, "CAD": 1.48, "NZD": 1.80, "GBP": 0.84, "EUR": 1.0}
+    rates = fx_eur.get("rates") if isinstance(fx_eur, dict) else {}
+    for reg in detail_obj.get("regions", []):
+        if not isinstance(reg, dict):
+            continue
+        slots = reg.get("price_slots") or []
+        curr = str(reg.get("price_currency") or "").upper()
+        if not slots or not curr:
+            continue
+        chosen = None
+        for pair in slots:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                try:
+                    t_s = int(pair[0])
+                    v = float(pair[1])
+                except Exception:
+                    continue
+                if t_s <= now_ts + 1800:
+                    chosen = v
+        if chosen is None:
+            try:
+                chosen = float(slots[-1][1])
+            except Exception:
+                chosen = None
+        if chosen is None:
+            continue
+        rate = float((rates or {}).get(curr) or fallback_rates.get(curr) or 0.0)
+        if rate > 0.0:
+            return round(chosen / rate, 2)
+    return None
 
 
 TRADE_PARTNER_NORM = {
@@ -4365,6 +4411,17 @@ def main():
         if sp is not None:
             z["spot_eur_mwh"] = round(sp, 2)
 
+    non_eu_price_map = {
+        "AU-NEM": extract_non_eu_eur_spot(au_detail, fx_eur, now_ts),
+        "CA": extract_non_eu_eur_spot(ca_detail, fx_eur, now_ts),
+        "NZ": extract_non_eu_eur_spot(nz_detail, fx_eur, now_ts),
+    }
+    for z in all_zones:
+        if z.get("spot_eur_mwh") is None and z.get("zone_id") in non_eu_price_map:
+            sp_ne = non_eu_price_map[z["zone_id"]]
+            if sp_ne is not None:
+                z["spot_eur_mwh"] = sp_ne
+
     trade_de, trade_health = update_trade_balance_de(now_utc, prev_trade)
     source_health.extend([trade_health, gsi_health])
 
@@ -4402,7 +4459,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.10.0",
+            "pipeline_version": "1.10.1",
             "live_zones_count": len(all_zones),
             "sources": source_health,
             "fx_eur": fx_eur,
