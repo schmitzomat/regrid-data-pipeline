@@ -437,9 +437,29 @@ def fetch_uk_neso(now_utc: datetime, prev_uk_detail: dict | None = None) -> tupl
             except Exception:
                 pass
 
+        # Official 48h CO2 forecast for UK NESO (keyless OGL v3.0)
+        uk_co2_fc: list[list] = []
+        fc_from = now_utc.strftime("%Y-%m-%dT%H:%MZ")
+        fc_code, fc_body = http_get(f"https://api.carbonintensity.org.uk/intensity/{fc_from}/fw48h", timeout=14)
+        if fc_code == 200 and fc_body:
+            try:
+                fc_items = json.loads(fc_body).get("data", [])
+                for idx_fc, item in enumerate(fc_items):
+                    # Keep hourly cadence (every 2nd 30-min item) to keep global_details compact (~48 pts)
+                    if idx_fc % 2 != 0:
+                        continue
+                    t_str = str(item.get("from", "")).replace("Z", "+00:00")
+                    ts_s = int(datetime.fromisoformat(t_str).timestamp())
+                    fc_val = (item.get("intensity") or {}).get("forecast")
+                    if fc_val is not None:
+                        uk_co2_fc.append([ts_s, round(float(fc_val), 1)])
+            except Exception:
+                pass
+
         uk_detail = {
             "source": "UK NESO Carbon Intensity (OGL v3.0)",
             "unit_is_percent": True,
+            "co2_forecast": uk_co2_fc,
             "regions": uk_regions,
         } if uk_regions else prev_uk_detail
 
@@ -1068,6 +1088,24 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
         except Exception:
             pass
 
+    # 6. DE 48h Renewable Share Forecast (for CO2 future trajectory)
+    ren_fc_out: list[list] = []
+    rf_code, rf_body = http_get("https://api.energy-charts.info/ren_share_forecast?country=de", timeout=14)
+    if rf_code == 200 and rf_body:
+        try:
+            rfj = json.loads(rf_body)
+            now_s = int(now_utc.timestamp()) - 7200
+            last_kept_ts = 0
+            for ts_v, val_v in zip(rfj.get("unix_seconds", []), rfj.get("ren_share", [])):
+                if val_v is None:
+                    continue
+                t_i = int(ts_v)
+                if t_i >= now_s and (t_i - last_kept_ts >= 3500 or last_kept_ts == 0):
+                    ren_fc_out.append([t_i, round(float(val_v), 1)])
+                    last_kept_ts = t_i
+        except Exception:
+            pass
+
     if not prices_out and not gen_out:
         return None, {"source_id": "de_lu_detail", "status": "ERROR", "zones_updated": 0, "message": "Keine DE-LU Detaildaten"}
 
@@ -1079,6 +1117,7 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
         "flows": flows_out,
         "installed": installed_out,
         "weather": weather_out,
+        "ren_forecast": ren_fc_out[:60],
     }
     return detail, {
         "source_id": "de_lu_detail",
@@ -2162,13 +2201,16 @@ def fetch_taiwan_live(now_utc: datetime, prev_tw_detail: dict | None = None) -> 
         gen_mw: dict[str, float] = {}
         bat_mw = 0.0
         for row in rows:
-            if not isinstance(row, list) or len(row) < 4:
+            if isinstance(row, dict):
+                cat = re.sub(r"<[^>]+>", "", str(row.get("機組類型") or row.get("fuel") or "")).strip()
+                unit = re.sub(r"<[^>]+>", "", str(row.get("機組名稱") or row.get("name") or "")).strip()
+                mw = _parse_num_clean(row.get("淨發電量(MW)") or row.get("net_mw") or row.get("value"))
+            elif isinstance(row, list) and len(row) >= 4:
+                cat = re.sub(r"<[^>]+>", "", str(row[0])).strip()
+                unit = re.sub(r"<[^>]+>", "", str(row[1])).strip()
+                mw = _parse_num_clean(row[3])
+            else:
                 continue
-            cat = re.sub(r"<[^>]+>", "", str(row[0])).strip()
-            unit = re.sub(r"<[^>]+>", "", str(row[1])).strip()
-            if not cat or "小計" in cat or "合計" in cat or "小計" in unit or "合計" in unit:
-                continue
-            mw = _parse_num_clean(row[3])
             if mw is None:
                 continue
             if "抽蓄負載" in cat or "儲能負載" in cat:
@@ -2660,7 +2702,11 @@ def fetch_de_forecast_deviation(de_detail: dict | None, prev_events: dict | None
     time.sleep(0.35)
     fc_sol = _fc_at("solar", act_solar)
 
-    wind_dev = round(act_wind - ((fc_won or 0.0) + (fc_woff or 0.0)), 0) if (fc_won is not None or fc_woff is not None) else prev_w
+    if (fc_won is not None and fc_woff is not None):
+        cand = round(act_wind - (fc_won + fc_woff), 0)
+        wind_dev = cand if abs(cand) <= 25000.0 else prev_w
+    else:
+        wind_dev = prev_w
     solar_dev = round(act_solar - fc_sol, 0) if fc_sol is not None else prev_s
     return wind_dev, solar_dev, act_ts
 
@@ -3237,7 +3283,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.7.0",
+            "pipeline_version": "1.7.1",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -3300,7 +3346,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.7.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.7.1: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
