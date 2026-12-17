@@ -40,10 +40,21 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 24,
-    "version_name": "1.14.4",
+    "version_code": 25,
+    "version_name": "1.15.0",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 25,
+            "name": "1.15.0",
+            "date": "2026-12-17",
+            "notes": [
+                "Multi-PV-Anlagen-Manager (Planer → Meine PV-Anlagen): Beliebige Anlagen & Dachseiten (Ost/West/Süd + Neigung), 48h-Prognose & Tages-Kalibrierung",
+                "Komplett neu gestaltete, größenadaptive Homescreen-Widgets mit Grafiken, Stand-Zeitstempel & direktem ↻ Refresh",
+                "Regionale Grünstrom- & Lade-Ampel als Widget (Ring-Tacho + 24h-Prognose rein nach CO₂/Grünstrom) sowie neues PV-Ertrags-Widget",
+                "15-Minuten-Widget-Aktualisierung, bereinigter Diagnose-Check & sofort aktueller Versionsverlauf in der App",
+            ],
+        },
         {
             "code": 24,
             "name": "1.14.4",
