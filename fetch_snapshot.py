@@ -38,6 +38,49 @@ PREV_DIR = Path("prev")
 
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
+APP_RELEASE_MANIFEST = {
+    "version_code": 19,
+    "version_name": "1.13.0",
+    "released_date": "2026-12-17",
+    "releases": [
+        {
+            "code": 19,
+            "name": "1.13.0",
+            "date": "2026-12-17",
+            "notes": [
+                "Zeitreise-Modus für Strompreis, CO₂-Verlauf & Strommix (ab 01.01.2018) im Dashboard & auf der Karte",
+                "Tages-Vergleichs-Badge (% günstiger & grüner im Vergleich zum 30-Tage-Schnitt)",
+                "Länder-Favoriten zum Anpinnen direkt über der Karte",
+                "Merit-Order-Analyse unter Statistik (Zusammenhang Erneuerbare % ↔ Strompreis)",
+                "Sauber beschrifteter PNG-Bildexport für Preis-, CO₂- & Länder-Diagramme",
+                "Smart-Prefetch der GitHub-Feeds + optionale 1×/Tag Offline-Archivierung",
+                "Aufgeräumte Lizenzübersicht & automatische Update-Info mit Changelog in den Einstellungen",
+            ],
+        },
+        {
+            "code": 18,
+            "name": "1.12.0",
+            "date": "2026-12-17",
+            "notes": [
+                "177 Länder-Energieprofile inkl. Jahres-Strommix, Pro-Kopf-Verbrauch & 10-Jahres-Energiewende-Diagramm",
+                "Neue globale Live-Daten: Argentinien (CAMMESA), Brasilien (5 Teilnetze ONS) & Neuseeland (em6)",
+                "CO₂-Verlauf reagiert direkt auf Produktion ↔ Verbrauch (1-Hop)",
+                "Weltkarte-Antippen für Australien, Kanada & Taiwan sowie Luxemburg-Trennung in Statistik → Handel behoben",
+            ],
+        },
+        {
+            "code": 17,
+            "name": "1.11.0",
+            "date": "2026-12-17",
+            "notes": [
+                "Interaktives CO₂-Verlaufsdiagramm (24h Vergangenheit + bis zu 72h Prognose)",
+                "Zwei echte Umschalter für Lifecycle/Direkt & Produktion/Verbrauch inkl. Erklärung",
+                "Vollständige Zeitraum- und Achsenbeschriftungen in der Preis-Statistik",
+            ],
+        },
+    ],
+}
+
 # IPCC AR5/AR6 median lifecycle factors (gCO2eq/kWh)
 LIFECYCLE_CO2 = {
     "solar": 45.0,
@@ -1616,6 +1659,101 @@ def fetch_de_national_stats(
     return out
 
 
+def fetch_de_merit_order_30d(now_utc: datetime) -> list[dict]:
+    """Computes 30-day German Merit-Order buckets (Renewable % -> Avg Spot EUR/MWh & negative price hours)."""
+    start_iso = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
+    end_iso = now_utc.strftime("%Y-%m-%d")
+    p_code, p_body = http_get(f"https://api.energy-charts.info/price?bzn=DE-LU&start={start_iso}&end={end_iso}", timeout=24)
+    if p_code != 200 or not p_body:
+        return []
+    time.sleep(2.4)
+    g_code, g_body = http_get(f"https://api.energy-charts.info/public_power?country=de&start={start_iso}&end={end_iso}", timeout=24)
+    if g_code != 200 or not g_body:
+        return []
+    try:
+        pr = json.loads(p_body)
+        price_by_hr: dict[int, list[float]] = {}
+        for ts, val in zip(pr.get("unix_seconds", []), pr.get("price", [])):
+            if val is None:
+                continue
+            price_by_hr.setdefault((int(ts) // 3600) * 3600, []).append(float(val))
+        price_hr = {h: sum(vs) / len(vs) for h, vs in price_by_hr.items() if vs}
+
+        gr = json.loads(g_body)
+        g_ts = gr.get("unix_seconds", [])
+        ptypes = gr.get("production_types", [])
+        ren_direct: list | None = None
+        ren_parts: dict[int, float] = {}
+        tot_parts: dict[int, float] = {}
+        ren_kw = ("solar", "wind", "hydro", "biomass", "geothermal")
+        skip_kw = ("load", "import", "export", "pumped storage consumption", "residual", "renewable share")
+        for pt in ptypes:
+            nm = str(pt.get("name", "")).lower()
+            arr = pt.get("data", [])
+            if "renewable share of generation" in nm or ("renewable share" in nm and ren_direct is None):
+                ren_direct = arr
+                continue
+            if any(sk in nm for sk in skip_kw):
+                continue
+            is_ren = any(rk in nm for rk in ren_kw)
+            for idx, v in enumerate(arr):
+                if v is None:
+                    continue
+                fv = float(v)
+                if fv <= 0.0:
+                    continue
+                tot_parts[idx] = tot_parts.get(idx, 0.0) + fv
+                if is_ren:
+                    ren_parts[idx] = ren_parts.get(idx, 0.0) + fv
+
+        ren_by_hr: dict[int, list[float]] = {}
+        for idx, ts in enumerate(g_ts):
+            hr = (int(ts) // 3600) * 3600
+            rp = None
+            if ren_direct is not None and idx < len(ren_direct) and ren_direct[idx] is not None:
+                rp = float(ren_direct[idx])
+            elif tot_parts.get(idx, 0.0) > 100.0:
+                rp = (ren_parts.get(idx, 0.0) / tot_parts[idx]) * 100.0
+            if rp is not None:
+                ren_by_hr.setdefault(hr, []).append(max(0.0, min(100.0, rp)))
+
+        specs = [
+            ("0-20", 0, 20),
+            ("20-40", 20, 40),
+            ("40-60", 40, 60),
+            ("60-80", 60, 80),
+            ("80-100", 80, 100),
+        ]
+        buckets = {s[0]: {"label": s[0], "min": s[1], "max": s[2], "spots": [], "neg": 0} for s in specs}
+        for hr, sp in price_hr.items():
+            r_list = ren_by_hr.get(hr)
+            if not r_list:
+                continue
+            ren_pct = sum(r_list) / len(r_list)
+            for lbl, lo, hi in specs:
+                if (lo <= ren_pct < hi) or (hi == 100 and ren_pct >= hi):
+                    buckets[lbl]["spots"].append(sp)
+                    if sp <= 0.0:
+                        buckets[lbl]["neg"] += 1
+                    break
+
+        out = []
+        for lbl, _, _ in specs:
+            b = buckets[lbl]
+            cnt = len(b["spots"])
+            out.append({
+                "label": lbl,
+                "min": b["min"],
+                "max": b["max"],
+                "hours": cnt,
+                "avg_spot": round(sum(b["spots"]) / cnt, 2) if cnt else 0.0,
+                "neg_hours": b["neg"],
+            })
+        return out if sum(x["hours"] for x in out) >= 24 else []
+    except Exception:
+        return []
+
+
 def fetch_expansion_and_gas(
     now_utc: datetime,
     prev_exp: dict | None,
@@ -1659,6 +1797,10 @@ def fetch_expansion_and_gas(
         and has_de_stats
         and (now_ts - int(prev_exp.get("generated_at_utc", 0)) < 64800)  # 18h TTL
     ):
+        if not prev_exp.get("merit_order"):
+            mo = fetch_de_merit_order_30d(now_utc)
+            if mo:
+                prev_exp = {**prev_exp, "merit_order": mo}
         return prev_exp, {
             "source_id": "expansion_and_gas",
             "status": "OK",
@@ -1841,6 +1983,7 @@ def fetch_expansion_and_gas(
         time.sleep(1.5)
 
     de_stats = fetch_de_national_stats(now_utc, prev_de_stats, charging_plz)
+    merit_order = fetch_de_merit_order_30d(now_utc) or (prev_exp.get("merit_order", []) if isinstance(prev_exp, dict) else [])
 
     out = {
         "generated_at_utc": now_ts,
@@ -1848,6 +1991,7 @@ def fetch_expansion_and_gas(
         "gas_storage": gas_info,
         "yearly_records": yearly_records_out,
         "de_stats": de_stats,
+        "merit_order": merit_order,
     }
     return out, {
         "source_id": "expansion_and_gas",
@@ -3795,9 +3939,10 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.8.0",
+            "pipeline_version": "1.8.1",
             "live_zones_count": len(all_zones),
             "sources": source_health,
+            "latest_app": APP_RELEASE_MANIFEST,
         },
         "zones": all_zones,
         "flows": de_detail["flows"] if de_detail else [],
@@ -3863,7 +4008,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.8.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.8.1: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
