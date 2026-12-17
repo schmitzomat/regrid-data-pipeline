@@ -1228,7 +1228,7 @@ TRADE_PARTNER_NORM = {
     "denmark": "DK1", "denmark 1": "DK1", "denmark 2": "DK2", "dk1": "DK1", "dk2": "DK2", "dk": "DK1",
     "norway": "NO2", "norway 2": "NO2", "no2": "NO2", "no": "NO2",
     "sweden": "SE4", "sweden 4": "SE4", "se4": "SE4", "se": "SE4",
-    "luxembourg": "DE-LU", "lu": "DE-LU",
+    "luxembourg": "LU", "lu": "LU",
     "united kingdom": "UK", "great britain": "UK", "uk": "UK", "gb": "UK",
 }
 
@@ -1293,6 +1293,12 @@ def update_trade_balance_de(now_utc: datetime, prev_trade: dict | None) -> tuple
     """
     cache = prev_trade if isinstance(prev_trade, dict) else {}
     periods: dict = dict(cache.get("periods", {}))
+    # Normalize any legacy cached "DE-LU" partner key to physical neighbor "LU" (Luxemburg)
+    for entry in periods.values():
+        if isinstance(entry, dict) and isinstance(entry.get("partners"), list):
+            for partner in entry["partners"]:
+                if isinstance(partner, dict) and partner.get("p") == "DE-LU":
+                    partner["p"] = "LU"
     cur_year = now_utc.year
     cur_month_key = now_utc.strftime("%Y-%m")
     today_iso = now_utc.strftime("%Y-%m-%d")
@@ -2282,6 +2288,490 @@ def fetch_taiwan_live(now_utc: datetime, prev_tw_detail: dict | None = None) -> 
         return None, prev_tw_detail, {"source_id": "taipower_tw", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
+def fetch_argentina_cammesa(now_utc: datetime, prev_ar_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches keyless 5-min live generation mix for Argentina (SADI) from CAMMESA Open Data."""
+    url = "https://api.cammesa.com/demanda-svc/generacion/ObtieneGeneracioEnergiaPorRegion?id_region=1002"
+    code, body = http_get(url, timeout=20, headers={"Accept": "application/json"})
+    if code != 200 or not body:
+        return None, prev_ar_detail, {
+            "source_id": "cammesa_ar",
+            "status": "PARTIAL" if prev_ar_detail else "ERROR",
+            "zones_updated": 0,
+            "message": f"CAMMESA HTTP {code}",
+        }
+    try:
+        rows = json.loads(body)
+        if not isinstance(rows, list):
+            raise ValueError("CAMMESA format unexpected")
+        by_ts: dict[int, tuple[dict, dict]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if "hidraulico" not in r or "termico" not in r:
+                continue
+            hyd = float(r.get("hidraulico") or 0.0)
+            term = float(r.get("termico") or 0.0)
+            nuc = float(r.get("nuclear") or 0.0)
+            ren_mw = float(r.get("renovable") or 0.0)
+            imp = float(r.get("importacion") or 0.0)
+            if hyd + term < 1000.0:
+                continue
+            f_str = str(r.get("fecha", "")).strip()
+            if not f_str:
+                continue
+            norm_iso = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", f_str)
+            dt = datetime.fromisoformat(norm_iso)
+            ts = int(dt.astimezone(timezone.utc).timestamp())
+            gen_map = {
+                "hydro": hyd,
+                "gas": term * 0.85,
+                "oil": term * 0.15,
+                "nuclear": nuc,
+                "wind_onshore": ren_mw * 0.75,
+                "solar": ren_mw * 0.25,
+                "net_import": imp,
+                "load": hyd + term + nuc + ren_mw + imp,
+            }
+            slot = _build_mw_slot(ts, gen_map)
+            if slot:
+                by_ts[ts] = (slot, gen_map)
+        if not by_ts:
+            return None, prev_ar_detail, {"source_id": "cammesa_ar", "status": "ERROR", "zones_updated": 0, "message": "CAMMESA Mix leer"}
+
+        sorted_ts = sorted(by_ts.keys())
+        cutoff = sorted_ts[-1] - 86400
+        recent_ts = [t for t in sorted_ts if t >= cutoff]
+        step = max(1, len(recent_ts) // 36)
+        slots = [by_ts[t][0] for idx, t in enumerate(recent_ts) if idx % step == 0 or idx == len(recent_ts) - 1]
+        latest_ts = sorted_ts[-1]
+        latest_gen_map = {k: v for k, v in by_ts[latest_ts][1].items() if k not in ("load", "net_import")}
+        metrics = compute_mix_metrics(latest_gen_map)
+        if not metrics:
+            return None, prev_ar_detail, {"source_id": "cammesa_ar", "status": "ERROR", "zones_updated": 0, "message": "CAMMESA Metrik leer"}
+
+        ar_snap = {
+            "zone_id": "AR",
+            "name_de": "Argentinien",
+            "country_code": "AR",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            **metrics,
+            "source": "CAMMESA (5-Min Live)",
+        }
+        ar_detail = {
+            "source": "CAMMESA Open Data (Argentinien · 5-Min Live)",
+            "unit_is_percent": False,
+            "regions": [{
+                "id": "AR",
+                "name_de": "Argentinien Gesamt (SADI)",
+                "updated_utc": latest_ts,
+                **metrics,
+                "generation": slots,
+            }],
+        }
+        return ar_snap, ar_detail, {
+            "source_id": "cammesa_ar",
+            "status": "OK",
+            "zones_updated": 1,
+            "message": f"Argentinien Live ({len(slots)} Slots)",
+        }
+    except Exception as e:
+        return None, prev_ar_detail, {"source_id": "cammesa_ar", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+def fetch_brazil_ons(now_utc: datetime, prev_br_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches hourly Brazil subsystem generation & load from ONS AWS S3 Open Data (CC BY 4.0) via Range request."""
+    url = f"https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/balanco_energia_subsistema_ho/BALANCO_ENERGIA_SUBSISTEMA_{now_utc.year}.csv"
+    code, body = http_get(url, timeout=24, headers={"Range": "bytes=-280000"})
+    if (code not in (200, 206) or not body) and now_utc.month == 1:
+        url_prev = f"https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/balanco_energia_subsistema_ho/BALANCO_ENERGIA_SUBSISTEMA_{now_utc.year - 1}.csv"
+        code, body = http_get(url_prev, timeout=24, headers={"Range": "bytes=-280000"})
+    if code not in (200, 206) or not body:
+        return None, prev_br_detail, {
+            "source_id": "ons_br",
+            "status": "PARTIAL" if prev_br_detail else "ERROR",
+            "zones_updated": 0,
+            "message": f"ONS S3 HTTP {code}",
+        }
+    try:
+        lines = body.splitlines()
+        if code == 206 and len(lines) > 1:
+            lines = lines[1:]  # drop first truncated line from byte Range slice
+        subsystems = {
+            "SIN": "Brasilien Gesamt (SIN)",
+            "SE": "Südost / Mitte-West (SP/Rio)",
+            "NE": "Nordost (Wind & Solar)",
+            "S": "Süden (Wasser)",
+            "N": "Norden (Amazonas)",
+        }
+        per_sub: dict[str, dict[int, tuple[dict, dict]]] = {k: {} for k in subsystems}
+        br_tz = ZoneInfo("America/Sao_Paulo")
+        for line in lines:
+            parts = line.split(";")
+            if len(parts) < 9:
+                continue
+            sid = parts[0].strip().upper()
+            if sid not in subsystems:
+                continue
+            ts_str = parts[2].strip()
+            try:
+                dt = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=br_tz)
+                ts = int(dt.astimezone(timezone.utc).timestamp())
+                hyd = max(0.0, float(parts[3]))
+                term = max(0.0, float(parts[4]))
+                won = max(0.0, float(parts[5]))
+                sol = max(0.0, float(parts[6]))
+                load = max(0.0, float(parts[7]))
+                imp = float(parts[8])
+            except Exception:
+                continue
+            gen_map = {
+                "hydro": hyd,
+                "wind_onshore": won,
+                "solar": sol,
+                "gas": term * 0.70,
+                "biomass": term * 0.20,
+                "hard_coal": term * 0.10,
+                "load": load if load > 5.0 else (hyd + term + won + sol),
+                "net_import": imp,
+            }
+            slot = _build_mw_slot(ts, gen_map)
+            if slot:
+                per_sub[sid][ts] = (slot, gen_map)
+
+        regions_out = []
+        sin_metrics: dict | None = None
+        sin_updated = int(now_utc.timestamp())
+        for sid, label in subsystems.items():
+            tmap = per_sub[sid]
+            if not tmap:
+                continue
+            sorted_ts = sorted(tmap.keys())[-24:]
+            slots = [tmap[t][0] for t in sorted_ts]
+            latest_t = sorted_ts[-1]
+            latest_mix = {k: v for k, v in tmap[latest_t][1].items() if k not in ("load", "net_import")}
+            m = compute_mix_metrics(latest_mix)
+            if not m:
+                continue
+            if sid == "SIN":
+                sin_metrics = m
+                sin_updated = latest_t
+            regions_out.append({
+                "id": sid,
+                "name_de": label,
+                "updated_utc": latest_t,
+                **m,
+                "generation": slots,
+            })
+
+        if not sin_metrics or not regions_out:
+            return None, prev_br_detail, {"source_id": "ons_br", "status": "ERROR", "zones_updated": 0, "message": "ONS Brasilien leer"}
+
+        br_snap = {
+            "zone_id": "BR",
+            "name_de": "Brasilien",
+            "country_code": "BR",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": sin_updated,
+            **sin_metrics,
+            "source": "ONS Open Data (CC BY 4.0 · 5 Regionen)",
+        }
+        br_detail = {
+            "source": "ONS Open Data Brasilien (CC BY 4.0)",
+            "unit_is_percent": False,
+            "regions": regions_out,
+        }
+        return br_snap, br_detail, {
+            "source_id": "ons_br",
+            "status": "OK",
+            "zones_updated": len(regions_out),
+            "message": f"Brasilien ONS: {len(regions_out)} Teilnetze aktiv",
+        }
+    except Exception as e:
+        return None, prev_br_detail, {"source_id": "ons_br", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+def fetch_new_zealand_em6(now_utc: datetime, prev_nz_detail: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+    """Fetches keyless 30-min live CO2 & renewables from em6 / Transpower NZ & maintains 24h rolling history."""
+    url = "https://api.em6.co.nz/ords/em6/data_api/current_carbon_intensity"
+    code, body = http_get(url, timeout=16, headers={"Accept": "application/json"})
+    if code != 200 or not body:
+        return None, prev_nz_detail, {
+            "source_id": "em6_nz",
+            "status": "PARTIAL" if prev_nz_detail else "ERROR",
+            "zones_updated": 0,
+            "message": f"NZ em6 HTTP {code}",
+        }
+    try:
+        items = json.loads(body).get("items", [])
+        if not items:
+            return None, prev_nz_detail, {"source_id": "em6_nz", "status": "ERROR", "zones_updated": 0, "message": "NZ em6 leer"}
+
+        prev_slots = []
+        if isinstance(prev_nz_detail, dict) and prev_nz_detail.get("regions"):
+            prev_slots = list(prev_nz_detail["regions"][0].get("generation", []))
+        slot_by_ts = {int(s["ts"]): s for s in prev_slots if isinstance(s, dict) and "ts" in s}
+
+        latest_item = None
+        latest_ts = 0
+        for item in items:
+            ts_str = str(item.get("timestamp", "")).strip()
+            if not ts_str:
+                continue
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            ts = int(dt.timestamp())
+            ren_pct = max(0.0, min(100.0, float(item.get("nz_renewable") or 85.0)))
+            co2_direct = float(item.get("nz_carbon_gkwh") or 50.0)
+            fos_pct = max(0.0, 100.0 - ren_pct)
+            # Represent NZ live percentages cleanly (Geo + Bio bundled in bio/geothermal, Hydro + Wind primary)
+            slot = {
+                "ts": ts,
+                "sol": round(ren_pct * 0.02, 1),
+                "won": round(ren_pct * 0.13, 1),
+                "wof": 0.0,
+                "hyd": round(ren_pct * 0.63, 1),
+                "bio": round(ren_pct * 0.22, 1),
+                "nuc": 0.0,
+                "gas": round(fos_pct * 0.80, 1),
+                "hc": round(fos_pct * 0.20, 1),
+                "oil": 0.0,
+                "bat": 0.0,
+                "oth": 0.0,
+                "load": 100.0,
+                "res": round(max(0.0, 100.0 - ren_pct * 0.15), 1),
+                "ren": round(ren_pct, 1),
+            }
+            slot_by_ts[ts] = slot
+            if ts > latest_ts:
+                latest_ts = ts
+                latest_item = (ts, ren_pct, co2_direct)
+
+        if latest_item is None:
+            return None, prev_nz_detail, {"source_id": "em6_nz", "status": "ERROR", "zones_updated": 0, "message": "NZ em6 Zeitstempel fehlt"}
+
+        rolling = [slot_by_ts[t] for t in sorted(slot_by_ts.keys())[-48:]]
+        _, ren_pct, co2_direct = latest_item
+        co2_life = round(co2_direct * 1.12, 1)
+        nz_snap = {
+            "zone_id": "NZ",
+            "name_de": "Neuseeland",
+            "country_code": "NZ",
+            "region": "GLOBAL",
+            "data_tier": "LIVE",
+            "updated_utc": int(now_utc.timestamp()),
+            "co2_lifecycle": co2_life,
+            "co2_direct": round(co2_direct, 1),
+            "ren_pct": round(ren_pct, 1),
+            "carbon_free_pct": round(ren_pct, 1),
+            "dominant_source": "hydro",
+            "source": "em6 / Transpower NZ (30-Min Live)",
+        }
+        nz_detail = {
+            "source": "em6 / Transpower Neuseeland (30-Min Live · Anteile in %)",
+            "unit_is_percent": True,
+            "regions": [{
+                "id": "NZ",
+                "name_de": "Neuseeland (Transpower / em6)",
+                "updated_utc": latest_ts,
+                "co2_lifecycle": co2_life,
+                "co2_direct": round(co2_direct, 1),
+                "ren_pct": round(ren_pct, 1),
+                "carbon_free_pct": round(ren_pct, 1),
+                "dominant_source": "hydro",
+                "generation": rolling,
+            }],
+        }
+        return nz_snap, nz_detail, {
+            "source_id": "em6_nz",
+            "status": "OK",
+            "zones_updated": 1,
+            "message": f"Neuseeland 30-Min Live ({len(rolling)} Slots)",
+        }
+    except Exception as e:
+        return None, prev_nz_detail, {"source_id": "em6_nz", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
+ISO3_TO_ISO2 = {
+    "AFG": "AF", "ALA": "AX", "ALB": "AL", "DZA": "DZ", "AND": "AD", "AGO": "AO", "ARG": "AR",
+    "ARM": "AM", "AUS": "AU", "AUT": "AT", "AZE": "AZ", "BHS": "BS", "BHR": "BH", "BGD": "BD",
+    "BLR": "BY", "BEL": "BE", "BLZ": "BZ", "BEN": "BJ", "BTN": "BT", "BOL": "BO", "BIH": "BA",
+    "BWA": "BW", "BRA": "BR", "BRN": "BN", "BGR": "BG", "BFA": "BF", "BDI": "BI", "KHM": "KH",
+    "CMR": "CM", "CAN": "CA", "CPV": "CV", "CAF": "CF", "TCD": "TD", "CHL": "CL", "CHN": "CN",
+    "COL": "CO", "COG": "CG", "COD": "CD", "CRI": "CR", "CIV": "CI", "HRV": "HR", "CUB": "CU",
+    "CYP": "CY", "CZE": "CZ", "DNK": "DK", "DJI": "DJ", "DOM": "DO", "ECU": "EC", "EGY": "EG",
+    "SLV": "SV", "GNQ": "GQ", "ERI": "ER", "EST": "EE", "SWZ": "SZ", "ETH": "ET", "FLK": "FK",
+    "FRO": "FO", "FJI": "FJ", "FIN": "FI", "FRA": "FR", "GAB": "GA", "GMB": "GM", "GEO": "GE",
+    "DEU": "DE", "GHA": "GH", "GRC": "GR", "GRL": "GL", "GTM": "GT", "GIN": "GN", "GNB": "GW",
+    "GUY": "GY", "HTI": "HT", "HND": "HN", "HUN": "HU", "ISL": "IS", "IND": "IN", "IDN": "ID",
+    "IRN": "IR", "IRQ": "IQ", "IRL": "IE", "IMN": "IM", "ISR": "IL", "ITA": "IT", "JAM": "JM",
+    "JPN": "JP", "JOR": "JO", "KAZ": "KZ", "KEN": "KE", "PRK": "KP", "KOR": "KR", "OWID_KOS": "XK",
+    "KWT": "KW", "KGZ": "KG", "LAO": "LA", "LVA": "LV", "LBN": "LB", "LSO": "LS", "LBR": "LR",
+    "LBY": "LY", "LTU": "LT", "LUX": "LU", "MDG": "MG", "MWI": "MW", "MYS": "MY", "MLI": "ML",
+    "MLT": "MT", "MRT": "MR", "MUS": "MU", "MEX": "MX", "MDA": "MD", "MNG": "MN", "MNE": "ME",
+    "MAR": "MA", "MOZ": "MZ", "MMR": "MM", "NAM": "NA", "NPL": "NP", "NLD": "NL", "NCL": "NC",
+    "NZL": "NZ", "NIC": "NI", "NER": "NE", "NGA": "NG", "MKD": "MK", "NOR": "NO", "OMN": "OM",
+    "PAK": "PK", "PSE": "PS", "PAN": "PA", "PNG": "PG", "PRY": "PY", "PER": "PE", "PHL": "PH",
+    "POL": "PL", "PRT": "PT", "PRI": "PR", "QAT": "QA", "ROU": "RO", "RUS": "RU", "RWA": "RW",
+    "SAU": "SA", "SEN": "SN", "SRB": "RS", "SLE": "SL", "SGP": "SG", "SVK": "SK", "SVN": "SI",
+    "SLB": "SB", "SOM": "SO", "ZAF": "ZA", "SSD": "SS", "ESP": "ES", "LKA": "LK", "SDN": "SD",
+    "SUR": "SR", "SWE": "SE", "CHE": "CH", "SYR": "SY", "TWN": "TW", "TJK": "TJ", "TZA": "TZ",
+    "THA": "TH", "TLS": "TL", "TGO": "TG", "TTO": "TT", "TUN": "TN", "TUR": "TR", "TKM": "TM",
+    "UGA": "UG", "UKR": "UA", "ARE": "AE", "GBR": "GB", "USA": "US", "URY": "UY", "UZB": "UZ",
+    "VUT": "VU", "VEN": "VE", "VNM": "VN", "ESH": "EH", "YEM": "YE", "ZMB": "ZM", "ZWE": "ZW",
+}
+
+
+def _opt_float(row: dict, key: str, digits: int | None = 1) -> float | None:
+    raw = str(row.get(key, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        if math.isnan(v) or math.isinf(v):
+            return None
+        return round(v, digits) if digits is not None else v
+    except Exception:
+        return None
+
+
+def fetch_world_profiles_owid(now_utc: datetime, prev_profiles: dict | None = None) -> tuple[dict | None, dict]:
+    """
+    7-day cached global country profiles + 10-year Energiewende trend from Ember / Our World in Data
+    (owid-energy-data.csv, CC BY 4.0, zero API key required).
+    """
+    now_ts = int(now_utc.timestamp())
+    if isinstance(prev_profiles, dict):
+        prev_countries = prev_profiles.get("countries", {})
+        age = now_ts - int(prev_profiles.get("generated_at_utc", 0))
+        if isinstance(prev_countries, dict) and len(prev_countries) >= 170 and age < 604800:
+            return prev_profiles, {
+                "source_id": "owid_profiles",
+                "status": "OK",
+                "zones_updated": len(prev_countries),
+                "message": f"{len(prev_countries)} Länderprofile im 7-Tage-Cache",
+            }
+
+    url = "https://raw.githubusercontent.com/owid/energy-data/master/owid-energy-data.csv"
+    code, body = http_get(url, timeout=45)
+    if code != 200 or not body:
+        if isinstance(prev_profiles, dict) and prev_profiles.get("countries"):
+            return prev_profiles, {
+                "source_id": "owid_profiles",
+                "status": "PARTIAL",
+                "zones_updated": len(prev_profiles["countries"]),
+                "message": f"OWID HTTP {code} (Cache behalten)",
+            }
+        return None, {"source_id": "owid_profiles", "status": "ERROR", "zones_updated": 0, "message": f"OWID HTTP {code}"}
+
+    try:
+        rows_by_cc: dict[str, list[tuple[int, dict]]] = {}
+        reader = csv.DictReader(io.StringIO(body))
+        for row in reader:
+            iso3 = str(row.get("iso_code", "")).strip()
+            cc = ISO3_TO_ISO2.get(iso3)
+            if not cc:
+                continue
+            try:
+                yr = int(float(row.get("year", 0)))
+            except Exception:
+                continue
+            if yr < 2015:
+                continue
+            gen = _opt_float(row, "electricity_generation", 2)
+            co2_g = _opt_float(row, "carbon_intensity_elec", 1)
+            ren = _opt_float(row, "renewables_share_elec", 1)
+            if gen is None and co2_g is None and ren is None:
+                continue
+            rows_by_cc.setdefault(cc, []).append((yr, row))
+
+        countries_out: dict[str, dict] = {}
+        for cc, entries in rows_by_cc.items():
+            entries.sort(key=lambda item: item[0])
+            # Pick latest year that has generation or mix shares
+            latest_yr, latest_row = entries[-1]
+            for yr, r in reversed(entries):
+                if _opt_float(r, "electricity_generation", 2) is not None or _opt_float(r, "renewables_share_elec", 1) is not None:
+                    latest_yr, latest_row = yr, r
+                    break
+
+            mix_map = {
+                k: v for k, col in (
+                    ("sol", "solar_share_elec"),
+                    ("win", "wind_share_elec"),
+                    ("hyd", "hydro_share_elec"),
+                    ("nuc", "nuclear_share_elec"),
+                    ("bio", "biofuel_share_elec"),
+                    ("oth", "other_renewables_share_elec_exc_biofuel"),
+                    ("gas", "gas_share_elec"),
+                    ("coal", "coal_share_elec"),
+                    ("oil", "oil_share_elec"),
+                )
+                if (v := _opt_float(latest_row, col, 1)) is not None and v >= 0.1
+            }
+            twh_map = {
+                k: v for k, col in (
+                    ("sol", "solar_electricity"),
+                    ("win", "wind_electricity"),
+                    ("hyd", "hydro_electricity"),
+                    ("nuc", "nuclear_electricity"),
+                    ("bio", "biofuel_electricity"),
+                    ("oth", "other_renewable_exc_biofuel_electricity"),
+                    ("gas", "gas_electricity"),
+                    ("coal", "coal_electricity"),
+                    ("oil", "oil_electricity"),
+                )
+                if (v := _opt_float(latest_row, col, 2)) is not None and v >= 0.01
+            }
+
+            trend = []
+            for yr, r in entries[-10:]:
+                r_ren = _opt_float(r, "renewables_share_elec", 1)
+                r_fos = _opt_float(r, "fossil_share_elec", 1)
+                r_co2 = _opt_float(r, "carbon_intensity_elec", 1)
+                if r_ren is None and r_fos is None:
+                    continue
+                trend.append([yr, r_ren, r_fos, r_co2])
+
+            pc = _opt_float(latest_row, "per_capita_electricity", 0)
+            if pc is None:
+                pc = _opt_float(latest_row, "electricity_demand_per_capita", 0)
+
+            countries_out[cc] = {
+                "yr": latest_yr,
+                "gen": _opt_float(latest_row, "electricity_generation", 2),
+                "dem": _opt_float(latest_row, "electricity_demand", 2),
+                "imp": _opt_float(latest_row, "net_elec_imports", 2),
+                "pc": int(pc) if pc is not None else None,
+                "co2_mt": _opt_float(latest_row, "greenhouse_gas_emissions", 2),
+                "co2_g": _opt_float(latest_row, "carbon_intensity_elec", 1),
+                "ren": _opt_float(latest_row, "renewables_share_elec", 1),
+                "cf": _opt_float(latest_row, "low_carbon_share_elec", 1),
+                "fos": _opt_float(latest_row, "fossil_share_elec", 1),
+                "mix": mix_map,
+                "twh": twh_map,
+                "trend": trend,
+            }
+
+        if not countries_out:
+            return prev_profiles, {"source_id": "owid_profiles", "status": "ERROR", "zones_updated": 0, "message": "OWID Parse leer"}
+
+        out = {
+            "generated_at_utc": now_ts,
+            "source": "Ember / Our World in Data (CC BY 4.0)",
+            "countries": countries_out,
+        }
+        return out, {
+            "source_id": "owid_profiles",
+            "status": "OK",
+            "zones_updated": len(countries_out),
+            "message": f"{len(countries_out)} Länderprofile aktualisiert (Ember/OWID)",
+        }
+    except Exception as e:
+        return prev_profiles, {"source_id": "owid_profiles", "status": "ERROR", "zones_updated": 0, "message": str(e)}
+
+
 _EN_MONTHS = (None, "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -3128,18 +3618,23 @@ def main():
     prev_de_detail = load_prev_json("de_lu_detail.json")
     prev_global_details = load_prev_json("global_details.json") or {}
     prev_countries = prev_global_details.get("countries", {}) if isinstance(prev_global_details, dict) else {}
+    prev_profiles = load_prev_json("world_profiles.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
 
     # Parallelize completely independent external API providers (~3x faster pipeline!)
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         f_eu = pool.submit(fetch_entsoe_europe, entsoe_key, now_utc)
         f_uk = pool.submit(fetch_uk_neso, now_utc, prev_countries.get("UK"))
         f_us = pool.submit(fetch_us_eia_live_and_detail, eia_key, now_utc)
         f_oe = pool.submit(fetch_openelectricity_au, oe_key, now_utc, prev_countries.get("AU"))
         f_ca = pool.submit(fetch_canada_live, now_utc, prev_countries.get("CA"))
         f_tw = pool.submit(fetch_taiwan_live, now_utc, prev_countries.get("TW"))
+        f_ar = pool.submit(fetch_argentina_cammesa, now_utc, prev_countries.get("AR"))
+        f_br = pool.submit(fetch_brazil_ons, now_utc, prev_countries.get("BR"))
+        f_nz = pool.submit(fetch_new_zealand_em6, now_utc, prev_countries.get("NZ"))
+        f_owid = pool.submit(fetch_world_profiles_owid, now_utc, prev_profiles)
         f_ie = pool.submit(fetch_ireland_eirgrid, now_utc, prev_countries.get("IE"))
         f_fi = pool.submit(fetch_fingrid_fi, fingrid_key, now_utc)
         f_fr = pool.submit(fetch_rte_fr, rte_gen_id, rte_gen_secret, now_utc)
@@ -3155,6 +3650,10 @@ def main():
         oe_zones, au_detail, oe_health = f_oe.result()
         ca_snap, ca_detail, ca_health = f_ca.result()
         tw_snap, tw_detail, tw_health = f_tw.result()
+        ar_snap, ar_detail, ar_health = f_ar.result()
+        br_snap, br_detail, br_health = f_br.result()
+        nz_snap, nz_detail, nz_health = f_nz.result()
+        world_profiles, owid_health = f_owid.result()
         ie_snap, ie_detail, ie_health = f_ie.result()
         fi_snap, fi_health = f_fi.result()
         fr_snap, fr_nuc_mw, fr_nuc_pct, rte_health = f_fr.result()
@@ -3193,6 +3692,16 @@ def main():
     if tw_snap:
         all_zones.append(tw_snap)
     source_health.append(tw_health)
+    if ar_snap:
+        all_zones.append(ar_snap)
+    source_health.append(ar_health)
+    if br_snap:
+        all_zones.append(br_snap)
+    source_health.append(br_health)
+    if nz_snap:
+        all_zones.append(nz_snap)
+    source_health.append(nz_health)
+    source_health.append(owid_health)
 
     by_id = {z["zone_id"]: z for z in all_zones}
     if ie_snap and "IE" not in by_id:
@@ -3270,6 +3779,9 @@ def main():
         ("CA", ca_detail),
         ("TW", tw_detail),
         ("IE", ie_detail),
+        ("AR", ar_detail),
+        ("BR", br_detail),
+        ("NZ", nz_detail),
     ):
         if isinstance(entry, dict) and entry.get("regions"):
             global_countries_out[ck] = entry
@@ -3283,7 +3795,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.7.1",
+            "pipeline_version": "1.8.0",
             "live_zones_count": len(all_zones),
             "sources": source_health,
         },
@@ -3344,9 +3856,14 @@ def main():
             json.dumps(charging_plz, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
+    if world_profiles:
+        (OUT_DIR / "world_profiles.json").write_text(
+            json.dumps(world_profiles, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.7.1: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.8.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
