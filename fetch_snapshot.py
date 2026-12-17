@@ -40,10 +40,20 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 23,
-    "version_name": "1.14.3",
+    "version_code": 24,
+    "version_name": "1.14.4",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 24,
+            "name": "1.14.4",
+            "date": "2026-12-17",
+            "notes": [
+                "Schneller 2-Minuten-Cooldown & direkte SMARD-Umschaltung im Direktmodus bei externen Server-Störungen (HTTP 502–504)",
+                "Paralleler SMARD-Strommix-Fallback (inkl. Speicher & EE-Anteil) bei Energy-Charts-Ausfällen",
+                "Verständlichere Status-Meldung in der API-Diagnose & entspanntere 4h-Toleranz für GitHub DE-LU",
+            ],
+        },
         {
             "code": 23,
             "name": "1.14.3",
