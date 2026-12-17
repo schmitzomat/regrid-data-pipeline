@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -227,17 +228,39 @@ ENTSOE_PSR_MAP = {
 }
 
 
+_EC_LOCK = threading.Lock()
+_EC_OUTAGE_STREAK = 0
+
+
+def ec_is_down() -> bool:
+    with _EC_LOCK:
+        return _EC_OUTAGE_STREAK >= 2
+
+
 def http_get_bytes(url: str, timeout: int = 18, headers: dict | None = None) -> tuple[int, bytes]:
+    global _EC_OUTAGE_STREAK
+    is_ec = "api.energy-charts.info" in url
+    if is_ec and ec_is_down():
+        return 503, b""
     hdrs = {"User-Agent": USER_AGENT}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if is_ec:
+                with _EC_LOCK:
+                    _EC_OUTAGE_STREAK = 0
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
+        if is_ec and e.code in (502, 503, 504):
+            with _EC_LOCK:
+                _EC_OUTAGE_STREAK += 1
         return e.code, b""
     except Exception:
+        if is_ec:
+            with _EC_LOCK:
+                _EC_OUTAGE_STREAK += 1
         return -1, b""
 
 
@@ -939,11 +962,43 @@ def fetch_open_meteo_wind_solar_grid(now_utc: datetime) -> tuple[list[dict], dic
         return [], {"source_id": "open_meteo_grid", "status": "ERROR", "zones_updated": 0, "message": str(e)}
 
 
-def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
+def _fetch_smard_series(filter_id: int, resolution: str = "quarterhour", chunks: int = 2) -> list[tuple[int, float]]:
+    """
+    Fetches time series from Bundesnetzagentur SMARD API (DL-DE-BY-2.0, keyless).
+    Returns sorted list of (ts_sec, value).
+    Note: for quarterhour generation/load series, SMARD values are MWh/15min (multiply by 4.0 -> MW);
+    filter 4169 prices are directly in EUR/MWh.
+    """
+    idx_code, idx_body = http_get(f"https://www.smard.de/app/chart_data/{filter_id}/DE/index_{resolution}.json", timeout=12)
+    if idx_code != 200 or not idx_body:
+        return []
+    try:
+        timestamps = json.loads(idx_body).get("timestamps", [])
+    except Exception:
+        return []
+    if not timestamps:
+        return []
+    by_ts: dict[int, float] = {}
+    for ch_ts in timestamps[-chunks:]:
+        d_code, d_body = http_get(f"https://www.smard.de/app/chart_data/{filter_id}/DE/{filter_id}_DE_{resolution}_{ch_ts}.json", timeout=12)
+        if d_code != 200 or not d_body:
+            continue
+        try:
+            for row in json.loads(d_body).get("series", []):
+                if isinstance(row, (list, tuple)) and len(row) >= 2 and row[1] is not None:
+                    by_ts[int(row[0] // 1000)] = float(row[1])
+        except Exception:
+            continue
+    return sorted(by_ts.items())
+
+
+def fetch_de_lu_detail(now_utc: datetime, prev_de_detail: dict | None = None) -> tuple[dict | None, dict]:
     """
     Aggregates DE-LU 15-min prices (yesterday..tomorrow), 48h generation mix,
     cross-border flows, installed power, and 5-day DE weather forecast into a single
     ~35 KB JSON so mobile clients only need 1 GitHub request instead of 5 direct API calls.
+    Falls back automatically to SMARD (Bundesnetzagentur, DL-DE-BY-2.0) + aWATTar when
+    Energy-Charts returns HTTP 503/5xx.
     """
     start_iso = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
     end_price_iso = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d")
@@ -954,8 +1009,10 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
     flows_out: list[dict] = []
     installed_out: list[dict] = []
     weather_out: list[dict] = []
+    price_src = "Energy-Charts"
+    gen_src = "Energy-Charts"
 
-    # 1. DE-LU Prices (Energy-Charts -> aWATTar fallback)
+    # 1. DE-LU Prices (Energy-Charts -> SMARD 4169 15-min fallback -> aWATTar fallback)
     p_code, p_body = http_get(f"https://api.energy-charts.info/price?bzn=DE-LU&start={start_iso}&end={end_price_iso}")
     if p_code == 200 and p_body:
         try:
@@ -974,6 +1031,17 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
             pass
 
     if not prices_out:
+        start_ts = int((now_utc - timedelta(days=1)).timestamp()) - 3600
+        end_price_ts = int((now_utc + timedelta(days=2)).timestamp())
+        sm_prices = _fetch_smard_series(4169, resolution="quarterhour", chunks=2)
+        if sm_prices:
+            for ts_s, val in sm_prices:
+                if start_ts <= ts_s <= end_price_ts:
+                    prices_out.append({"ts": ts_s, "spot": round(val, 2), "min": 15})
+            if prices_out:
+                price_src = "SMARD"
+
+    if not prices_out:
         now_ms = int(now_utc.timestamp() * 1000)
         aw_code, aw_body = http_get(
             f"https://api.awattar.de/v1/marketdata?start={now_ms - 86400000}&end={now_ms + 172800000}"
@@ -988,6 +1056,8 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
                         "spot": round(float(item["marketprice"]), 2),
                         "min": max(15, min(60, (e_sec - s_sec) // 60)),
                     })
+                if prices_out:
+                    price_src = "aWATTar"
             except Exception:
                 pass
 
@@ -1074,6 +1144,72 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
                 })
         except Exception:
             pass
+
+    if not gen_out:
+        # SMARD 15-min generation/load fallback (values are MWh/15min -> multiply by 4.0 to convert to MW!)
+        smard_filters = {
+            4068: "so",
+            1225: "wf",
+            4067: "wo",
+            1226: "hy",
+            4066: "bi",
+            4069: "hc",
+            1223: "li",
+            4071: "ga",
+            4070: "st",
+            410: "lo",
+            4359: "rl",
+        }
+        sm_by_ts: dict[int, dict[str, float]] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=6) as sm_pool:
+                futs = {fid: sm_pool.submit(_fetch_smard_series, fid, "quarterhour", 2) for fid in smard_filters}
+                for fid, fut in futs.items():
+                    key = smard_filters[fid]
+                    for ts_s, val_mwh_15m in fut.result():
+                        sm_by_ts.setdefault(ts_s, {})[key] = max(0.0, val_mwh_15m * 4.0)
+        except Exception:
+            sm_by_ts = {}
+
+        if sm_by_ts:
+            cutoff_48h = int(now_utc.timestamp()) - 48 * 3600
+            valid_ts = sorted(t for t, d in sm_by_ts.items() if t >= cutoff_48h and d.get("lo", 0.0) > 1000.0)
+            if valid_ts:
+                latest_ts = valid_ts[-1]
+                recent_12h_cut = latest_ts - 12 * 3600
+                for ts_s in valid_ts:
+                    if ts_s < recent_12h_cut and (ts_s % 3600 != 0):
+                        continue
+                    d = sm_by_ts[ts_s]
+                    lo_v = round(d.get("lo", 0.0), 1)
+                    so_v = round(d.get("so", 0.0), 1)
+                    wo_v = round(d.get("wo", 0.0), 1)
+                    wf_v = round(d.get("wf", 0.0), 1)
+                    hy_v = round(d.get("hy", 0.0), 1)
+                    bi_v = round(d.get("bi", 0.0), 1)
+                    rl_v = round(d.get("rl", max(0.0, lo_v - so_v - wo_v - wf_v)), 1)
+                    ren_sum = so_v + wo_v + wf_v + hy_v + bi_v
+                    rs_v = round(min(100.0, 100.0 * ren_sum / lo_v), 1) if lo_v > 0.0 else None
+                    gen_out.append({
+                        "ts": ts_s,
+                        "so": so_v,
+                        "wo": wo_v,
+                        "wf": wf_v,
+                        "hy": hy_v,
+                        "bi": bi_v,
+                        "nu": 0.0,
+                        "ga": round(d.get("ga", 0.0), 1),
+                        "hc": round(d.get("hc", 0.0), 1),
+                        "li": round(d.get("li", 0.0), 1),
+                        "oi": 0.0,
+                        "st": round(d.get("st", 0.0), 1),
+                        "im": 0.0,
+                        "lo": lo_v,
+                        "rl": rl_v,
+                        "rs": rs_v,
+                    })
+                if gen_out:
+                    gen_src = "SMARD"
 
     # 3. DE Cross-Border Flows (cbpf)
     f_code, f_body = http_get("https://api.energy-charts.info/cbpf?country=de")
@@ -1195,6 +1331,13 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
         except Exception:
             pass
 
+    if not flows_out and isinstance(prev_de_detail, dict) and prev_de_detail.get("flows"):
+        flows_out = prev_de_detail["flows"]
+    if not installed_out and isinstance(prev_de_detail, dict) and prev_de_detail.get("installed"):
+        installed_out = prev_de_detail["installed"]
+    if not ren_fc_out and isinstance(prev_de_detail, dict) and prev_de_detail.get("ren_forecast"):
+        ren_fc_out = prev_de_detail["ren_forecast"]
+
     if not prices_out and not gen_out:
         return None, {"source_id": "de_lu_detail", "status": "ERROR", "zones_updated": 0, "message": "Keine DE-LU Detaildaten"}
 
@@ -1212,7 +1355,7 @@ def fetch_de_lu_detail(now_utc: datetime) -> tuple[dict | None, dict]:
         "source_id": "de_lu_detail",
         "status": "OK",
         "zones_updated": 1,
-        "message": f"{len(prices_out)} Preise, {len(gen_out)} Mix-Slots",
+        "message": f"{len(prices_out)} Preise ({price_src}), {len(gen_out)} Mix-Slots ({gen_src})",
     }
 
 
@@ -1402,7 +1545,7 @@ def update_eu_prices_cache(
                     }
             except Exception:
                 pass
-        elif code == 429:
+        elif code in (429, 502, 503, 504):
             break
         time.sleep(2.3)
 
@@ -1591,7 +1734,11 @@ def update_trade_balance_de(now_utc: datetime, prev_trade: dict | None) -> tuple
                     "updated_utc": now_ts,
                     "partners": res,
                 }
+            elif ec_is_down():
+                break
             time.sleep(2.4)
+        if ec_is_down():
+            break
 
     out = {
         "generated_at_utc": now_ts,
@@ -1872,7 +2019,7 @@ def fetch_de_merit_order_30d(now_utc: datetime) -> list[dict]:
     start_iso = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
     end_iso = now_utc.strftime("%Y-%m-%d")
     p_code, p_body = http_get(f"https://api.energy-charts.info/price?bzn=DE-LU&start={start_iso}&end={end_iso}", timeout=24)
-    if p_code != 200 or not p_body:
+    if p_code != 200 or not p_body or ec_is_down():
         return []
     time.sleep(2.4)
     g_code, g_body = http_get(f"https://api.energy-charts.info/public_power?country=de&start={start_iso}&end={end_iso}", timeout=24)
@@ -4278,7 +4425,7 @@ def main():
         f_fr = pool.submit(fetch_rte_fr, rte_gen_id, rte_gen_secret, now_utc)
         f_dkbe = pool.submit(fetch_energinet_dk_and_elia_be, now_utc)
         f_grid = pool.submit(fetch_open_meteo_wind_solar_grid, now_utc)
-        f_de = pool.submit(fetch_de_lu_detail, now_utc)
+        f_de = pool.submit(fetch_de_lu_detail, now_utc, prev_de_detail)
         f_gsi = pool.submit(compute_germany_gsi_map, now_utc, prev_gsi)
         f_chg = pool.submit(fetch_de_charging_plz, now_utc, prev_charging)
 
@@ -4459,7 +4606,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.10.1",
+            "pipeline_version": "1.10.2",
             "live_zones_count": len(all_zones),
             "sources": source_health,
             "fx_eur": fx_eur,
