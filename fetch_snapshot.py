@@ -40,10 +40,21 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 25,
-    "version_name": "1.15.0",
+    "version_code": 26,
+    "version_name": "1.15.1",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 26,
+            "name": "1.15.1",
+            "date": "2026-12-17",
+            "notes": [
+                "Homescreen-Widgets komplett neu aufgebaut: gestochen scharfe native Systemschrift, keine Streckung & keine Kanten-Linien",
+                "Heimat-Grünstrom-Widget mit perfekt rundem Ring-Tacho, konkreter Ladezeit-Empfehlung & 24h-Balken im breiten Format",
+                "Strommix-Widget mit sauberer Mix-Leiste + farbiger Prozent-Legende; Preis- & PV-Widget ohne Text-Überschneidung",
+                "PV-Standortsuche streng auf Deutschland (alle DE-PLZs) + Erklärungen & Standardwerte für WR-Limit und Systemverluste",
+            ],
+        },
         {
             "code": 25,
             "name": "1.15.0",
