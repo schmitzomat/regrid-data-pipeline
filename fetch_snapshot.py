@@ -40,10 +40,20 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 26,
-    "version_name": "1.15.1",
+    "version_code": 27,
+    "version_name": "1.15.2",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 27,
+            "name": "1.15.2",
+            "date": "2026-12-17",
+            "notes": [
+                "Neues 4×2 Widget „Grünstrom & CO₂-Ladefenster“ im Verbraucher-Tipp-Stil mit 24h-CO₂-/Grünstrom-Verlauf & bestem Ladefenster",
+                "PV-Prognose-Widget repariert (goAsync + SQLite-Wettercache + Tarif-PV-Fallback für sofortige Kurve & Werte)",
+                "Strommix & CO₂ im kompakten 4×1-Leistenformat; Heimat-Grünstrom sauber auf das 2×2-Ring-Format fokussiert",
+            ],
+        },
         {
             "code": 26,
             "name": "1.15.1",
