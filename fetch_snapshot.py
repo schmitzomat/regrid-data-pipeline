@@ -39,10 +39,21 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 21,
-    "version_name": "1.14.1",
+    "version_code": 22,
+    "version_name": "1.14.2",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 22,
+            "name": "1.14.2",
+            "date": "2026-12-17",
+            "notes": [
+                "Live-Börsenpreise jetzt auch für Großbritannien (Elexon BMRS · £/MWh & EUR) und Irland (SEMOpx Day-Ahead) inkl. Europa-Ranking",
+                "Welt-Archiv wächst jetzt bis auf 365 Tage Tagesbilanz (+ 7 Tage stündlich) inkl. UK sowie 7-Tage-Sofort-Puffer für Deutschland",
+                "Kompakte Datum-Zeitreise-Leiste (< 📅 Datum >) für weltweite Live-Länder + Füllhinweis bei neuen 24h-Preiskurven",
+                "Vollständiger Smart-Prefetch beim App-Start (inkl. 50-Hz-Netzfrequenz, Regelzonen, US-Netze & PLZ-Karte) + Grenzfluss-Hinweis",
+            ],
+        },
         {
             "code": 21,
             "name": "1.14.1",
@@ -1201,15 +1212,119 @@ PRICE_CACHE_BIDS = [
 ]
 
 
+def fetch_uk_elexon_prices(now_utc: datetime, fx_eur: dict) -> tuple[list[list], list[list]]:
+    """
+    Fetches keyless UK 30-min wholesale market index prices (GBP/MWh) from Elexon BMRS Insights API
+    (BSC Open Data Licence) and converts them to EUR/MWh using ECB FX rate.
+    Returns (gbp_slots, eur_slots) where each entry is [ts_sec, value].
+    """
+    from_str = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%MZ")
+    to_str = (now_utc + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%MZ")
+    url = (
+        "https://data.elexon.co.uk/bmrs/api/v1/balancing/pricing/market-index"
+        f"?from={urllib.parse.quote(from_str)}&to={urllib.parse.quote(to_str)}&format=json"
+    )
+    code, body = http_get(url, timeout=16, headers={"Accept": "application/json"})
+    if code != 200 or not body:
+        return [], []
+    try:
+        rows = json.loads(body).get("data", [])
+        apx_by_ts: dict[int, float] = {}
+        any_by_ts: dict[int, list[float]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            price = r.get("price")
+            ts_str = str(r.get("startTime", "")).strip()
+            if price is None or not ts_str:
+                continue
+            p_val = float(price)
+            vol = float(r.get("volume") or 0.0)
+            prov = str(r.get("dataProvider", "")).upper()
+            ts_s = int(datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp())
+            if prov == "APXMIDP" and (vol > 0.0 or p_val != 0.0):
+                apx_by_ts[ts_s] = p_val
+            elif vol > 0.0:
+                any_by_ts.setdefault(ts_s, []).append(p_val)
+        merged: dict[int, float] = {}
+        for t in sorted(set(apx_by_ts.keys()) | set(any_by_ts.keys())):
+            if t in apx_by_ts:
+                merged[t] = apx_by_ts[t]
+            elif any_by_ts.get(t):
+                vals = any_by_ts[t]
+                merged[t] = sum(vals) / len(vals)
+        gbp_rate = float((fx_eur.get("rates") or {}).get("GBP") or 0.84)
+        if gbp_rate <= 0.1:
+            gbp_rate = 0.84
+        sorted_ts = sorted(merged.keys())[-48:]
+        gbp_slots = [[t, round(merged[t], 2)] for t in sorted_ts]
+        eur_slots = [[t, round(merged[t] / gbp_rate, 2)] for t in sorted_ts]
+        return gbp_slots, eur_slots
+    except Exception:
+        return [], []
+
+
+def fetch_ireland_semopx_prices() -> list[list]:
+    """
+    Fetches keyless Ireland (ROI-DA) Day-Ahead EUR/MWh prices from public SEMOpx static reports API.
+    Returns list of [ts_sec, eur_mwh].
+    """
+    list_url = (
+        "https://reports.semopx.com/api/v1/documents/static-reports"
+        "?DPuG_ID=EA-001&ReportName=Market%20Results&sort_by=PublishTime&order_by=DESC&page_size=12"
+    )
+    code, body = http_get(list_url, timeout=16, headers={"Accept": "application/json"})
+    if code != 200 or not body:
+        return []
+    try:
+        items = json.loads(body).get("items", [])
+        dam_item = next(
+            (it for it in items if str(it.get("ResourceName", "")).startswith("MarketResult_SEM-DA_")),
+            None,
+        )
+        if not dam_item:
+            return []
+        res_name = str(dam_item["ResourceName"])
+        c2, csv_body = http_get(f"https://reports.semopx.com/documents/{urllib.parse.quote(res_name)}", timeout=18)
+        if c2 != 200 or not csv_body:
+            return []
+        lines = csv_body.splitlines()
+        in_target = False
+        for market_tag in ("Market;ROI-DA", "Market;NI-DA"):
+            in_target = False
+            for idx, ln in enumerate(lines):
+                s = ln.strip()
+                if s.startswith("Market;"):
+                    in_target = (s == market_tag)
+                elif in_target and s.startswith("Index prices;") and s.endswith(";EUR"):
+                    if idx + 2 < len(lines):
+                        ts_parts = [p.strip() for p in lines[idx + 1].split(";") if p.strip()]
+                        val_parts = [p.strip().replace(",", ".") for p in lines[idx + 2].split(";") if p.strip()]
+                        slots: list[list] = []
+                        for t_str, v_str in zip(ts_parts, val_parts):
+                            try:
+                                ts_s = int(datetime.fromisoformat(t_str.replace("Z", "+00:00")).timestamp())
+                                slots.append([ts_s, round(float(v_str), 2)])
+                            except Exception:
+                                pass
+                        if slots:
+                            return slots
+        return []
+    except Exception:
+        return []
+
+
 def update_eu_prices_cache(
     now_utc: datetime,
     de_prices: list[dict],
     prev_cache: dict | None,
+    fx_eur: dict | None = None,
 ) -> tuple[dict, dict]:
     """
     Maintains 1x-daily cached EU day-ahead spot prices (CC BY 4.0 from Energy-Charts)
-    to colorize the Europe Spot-Price map without calling /price on every 30-min run.
-    Caps fresh fetches at 8 zones per run so Energy-Charts HTTP 429 never triggers.
+    plus UK (Elexon BMRS Open Data) and Ireland (SEMOpx Day-Ahead) so the Europe map & ranking
+    cover ~37 zones without calling ENTSO-E A44 or hitting HTTP 429.
+    Caps Energy-Charts fresh fetches at 8 zones per run.
     """
     cache_zones: dict = dict((prev_cache or {}).get("zones", {}))
     today_date = now_utc.strftime("%Y-%m-%d")
@@ -1224,6 +1339,29 @@ def update_eu_prices_cache(
             "has_tomorrow": any(p["ts"] >= tomorrow_start_ts for p in de_prices),
             "slots": [[p["ts"], p["spot"]] for p in de_prices[-192:]],
         }
+
+    # UK live market index prices (Elexon BMRS, converted GBP -> EUR)
+    if fx_eur is not None:
+        _, uk_eur = fetch_uk_elexon_prices(now_utc, fx_eur)
+        if uk_eur:
+            cache_zones["UK"] = {
+                "date": today_date,
+                "has_tomorrow": any(s[0] >= tomorrow_start_ts for s in uk_eur),
+                "slots": uk_eur,
+            }
+
+    # Ireland Day-Ahead EUR/MWh prices via SEMOpx open static reports
+    ie_existing = cache_zones.get("IE")
+    ie_has_today = isinstance(ie_existing, dict) and any(today_start_ts <= s[0] < tomorrow_start_ts for s in ie_existing.get("slots", []))
+    ie_has_tomorrow = isinstance(ie_existing, dict) and any(s[0] >= tomorrow_start_ts for s in ie_existing.get("slots", []))
+    if not ie_has_today or (now_utc.hour >= 13 and not ie_has_tomorrow):
+        ie_slots = fetch_ireland_semopx_prices()
+        if ie_slots:
+            cache_zones["IE"] = {
+                "date": today_date,
+                "has_tomorrow": any(s[0] >= tomorrow_start_ts for s in ie_slots),
+                "slots": ie_slots,
+            }
 
     fetches = 0
     for bzn in PRICE_CACHE_BIDS:
@@ -3836,17 +3974,22 @@ def decrypt_prev_enc_files(feed_key_hex: str) -> None:
 
 
 def fetch_fx_eur(now_utc: datetime, prev_snapshot: dict | None) -> dict:
-    """Fetches 1x daily ECB reference FX rates EUR -> AUD, NZD, CAD via Frankfurter.dev."""
+    """Fetches 1x daily ECB reference FX rates EUR -> AUD, NZD, CAD, GBP via Frankfurter.dev."""
     now_ts = int(now_utc.timestamp())
     prev_fx = (prev_snapshot or {}).get("meta", {}).get("fx_eur") if isinstance(prev_snapshot, dict) else None
-    if isinstance(prev_fx, dict) and (now_ts - int(prev_fx.get("updated_utc", 0))) < 64800 and prev_fx.get("rates"):
+    if (
+        isinstance(prev_fx, dict)
+        and (now_ts - int(prev_fx.get("updated_utc", 0))) < 64800
+        and isinstance(prev_fx.get("rates"), dict)
+        and all(k in prev_fx["rates"] for k in ("AUD", "NZD", "CAD", "GBP"))
+    ):
         return prev_fx
-    code, body = http_get("https://api.frankfurter.dev/v1/latest?from=EUR&to=AUD,NZD,CAD", timeout=12)
+    code, body = http_get("https://api.frankfurter.dev/v1/latest?from=EUR&to=AUD,NZD,CAD,GBP", timeout=12)
     if code == 200 and body:
         try:
             d = json.loads(body)
             rates = d.get("rates", {})
-            if all(k in rates for k in ("AUD", "NZD", "CAD")):
+            if all(k in rates for k in ("AUD", "NZD", "CAD", "GBP")):
                 return {
                     "base": "EUR",
                     "date": str(d.get("date", now_utc.strftime("%Y-%m-%d"))),
@@ -3855,17 +3998,20 @@ def fetch_fx_eur(now_utc: datetime, prev_snapshot: dict | None) -> dict:
                         "AUD": round(float(rates["AUD"]), 4),
                         "NZD": round(float(rates["NZD"]), 4),
                         "CAD": round(float(rates["CAD"]), 4),
+                        "GBP": round(float(rates["GBP"]), 4),
                     },
                 }
         except Exception:
             pass
     if isinstance(prev_fx, dict) and prev_fx.get("rates"):
-        return prev_fx
+        r_copy = dict(prev_fx["rates"])
+        r_copy.setdefault("GBP", 0.84)
+        return {**prev_fx, "rates": r_copy}
     return {
         "base": "EUR",
         "date": "fallback",
         "updated_utc": now_ts,
-        "rates": {"AUD": 1.67, "NZD": 2.00, "CAD": 1.54},
+        "rates": {"AUD": 1.67, "NZD": 2.00, "CAD": 1.54, "GBP": 0.84},
     }
 
 
@@ -3890,12 +4036,14 @@ def update_global_history(
     now_utc: datetime,
     us_detail: dict | None,
     global_countries: dict[str, dict],
+    de_detail: dict | None,
     prev_history: dict | None,
 ) -> dict:
     """
-    Maintains a rolling archive for non-European live countries (US, AU, CA, BR, AR, NZ, TW):
-      - hourly_days: latest 7 UTC days of full GenerationSlots (powers Origin-Chart + CO2 Zeitreise)
-      - daily_summary: latest 30 UTC days of daily average CO2, renewable % & dominant fuel
+    Maintains a rolling archive for US, AU, CA, BR, AR, NZ, TW, UK (+ DE-LU 7d immediate buffer):
+      - hourly_days: latest 7 UTC days of hourly GenerationSlots (Origin-Chart + CO2 Zeitreise)
+      - daily_summary: latest 365 UTC days (1 full year!) of daily average CO2, renewable % & dominant fuel
+      - de_lu_prices_7d: rolling 7-day DE-LU spot prices [[ts, eur_mwh]] for instant phone Time-Travel
     """
     prev_countries = (prev_history or {}).get("countries", {}) if isinstance(prev_history, dict) else {}
     out_countries: dict[str, dict] = {}
@@ -3905,14 +4053,25 @@ def update_global_history(
         us_reg = next((r for r in us_detail["regions"] if r.get("id") == "US48"), us_detail["regions"][0])
         sources.append(("US", list(us_reg.get("generation", []))))
 
-    pref_reg = {"AU": "NEM", "CA": "CA-ON", "BR": "SIN", "AR": "AR", "NZ": "NZ", "TW": "TW"}
-    for cc in ("AU", "CA", "BR", "AR", "NZ", "TW"):
+    pref_reg = {"AU": "NEM", "CA": "CA-ON", "BR": "SIN", "AR": "AR", "NZ": "NZ", "TW": "TW", "UK": "UK"}
+    for cc in ("AU", "CA", "BR", "AR", "NZ", "TW", "UK"):
         c_entry = global_countries.get(cc)
         if not isinstance(c_entry, dict) or not c_entry.get("regions"):
             continue
         target_id = pref_reg.get(cc, "")
         reg = next((r for r in c_entry["regions"] if r.get("id") == target_id), c_entry["regions"][0])
         sources.append((cc, list(reg.get("generation", []))))
+
+    # Also archive hourly-aligned DE-LU generation for instant 7-day mobile Zeitreise without Energy-Charts calls
+    if isinstance(de_detail, dict) and de_detail.get("generation"):
+        de_hourly: dict[int, dict] = {}
+        for g in de_detail["generation"]:
+            if isinstance(g, dict) and "ts" in g:
+                ts_hr = (int(g["ts"]) // 3600) * 3600
+                if ts_hr not in de_hourly or int(g["ts"]) == ts_hr:
+                    de_hourly[ts_hr] = {**g, "ts": ts_hr}
+        if de_hourly:
+            sources.append(("DE-LU", [de_hourly[t] for t in sorted(de_hourly.keys())]))
 
     all_ccs = set(prev_countries.keys()) | {cc for cc, _ in sources}
     latest_by_cc = {cc: slots for cc, slots in sources}
@@ -3937,7 +4096,6 @@ def update_global_history(
             if not isinstance(sl, dict) or "ts" not in sl:
                 continue
             ts_s = int(sl["ts"])
-            # Bucket hourly-aligned or keep raw timestamp per UTC day (deduped by ts)
             day_str = datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%d")
             day_list = hourly_days.setdefault(day_str, [])
             day_by_ts = {int(x["ts"]): x for x in day_list if isinstance(x, dict) and "ts" in x}
@@ -3971,16 +4129,31 @@ def update_global_history(
 
         kept_day_keys = sorted(hourly_days.keys())[-7:]
         trimmed_hourly = {k: hourly_days[k] for k in kept_day_keys}
-        kept_summary = [daily_map[k] for k in sorted(daily_map.keys())[-30:]]
+        kept_summary = [daily_map[k] for k in sorted(daily_map.keys())[-365:]]
         if trimmed_hourly or kept_summary:
             out_countries[cc] = {
                 "hourly_days": trimmed_hourly,
                 "daily_summary": kept_summary,
             }
 
+    # Merge rolling 7-day DE-LU spot prices (hourly-aligned for compactness ~40 KB, covers full 7d buffer)
+    now_ts = int(now_utc.timestamp())
+    cutoff_7d = now_ts - 7 * 86400
+    de_p_map: dict[int, float] = {}
+    if isinstance(prev_history, dict):
+        for pair in prev_history.get("de_lu_prices_7d", []):
+            if isinstance(pair, list) and len(pair) >= 2 and int(pair[0]) >= cutoff_7d:
+                de_p_map[int(pair[0])] = float(pair[1])
+    if isinstance(de_detail, dict):
+        for p in de_detail.get("prices", []):
+            if isinstance(p, dict) and "ts" in p and "spot" in p and int(p["ts"]) >= cutoff_7d:
+                de_p_map[int(p["ts"])] = round(float(p["spot"]), 2)
+    de_prices_7d = [[t, de_p_map[t]] for t in sorted(de_p_map.keys())]
+
     return {
-        "generated_at_utc": int(now_utc.timestamp()),
+        "generated_at_utc": now_ts,
         "countries": out_countries,
+        "de_lu_prices_7d": de_prices_7d,
     }
 
 
@@ -4170,8 +4343,20 @@ def main():
                 all_zones.append(pz)
                 existing_ids.add(zid)
 
+    fx_eur = fetch_fx_eur(now_utc, prev_snapshot)
+
+    # Attach Elexon BMRS UK GBP/MWh price slots to UK detail region before building eu_prices_cache & global_details
+    if isinstance(uk_detail, dict) and isinstance(uk_detail.get("regions"), list):
+        uk_main_reg = next((r for r in uk_detail["regions"] if r.get("id") == "UK"), None)
+        if uk_main_reg is not None:
+            uk_gbp, _ = fetch_uk_elexon_prices(now_utc, fx_eur)
+            if uk_gbp:
+                uk_main_reg["price_currency"] = "GBP"
+                uk_main_reg["price_source"] = "Elexon BMRS Market Index (GBP/MWh)"
+                uk_main_reg["price_slots"] = uk_gbp
+
     eu_price_cache, price_health = update_eu_prices_cache(
-        now_utc, de_detail["prices"] if de_detail else [], prev_prices
+        now_utc, de_detail["prices"] if de_detail else [], prev_prices, fx_eur=fx_eur
     )
     source_health.append(price_health)
 
@@ -4205,8 +4390,7 @@ def main():
         if isinstance(entry, dict) and entry.get("regions"):
             global_countries_out[ck] = entry
 
-    fx_eur = fetch_fx_eur(now_utc, prev_snapshot)
-    global_history = update_global_history(now_utc, us_detail, global_countries_out, prev_global_history)
+    global_history = update_global_history(now_utc, us_detail, global_countries_out, de_detail, prev_global_history)
 
     global_details = {
         "generated_at_utc": now_ts,
@@ -4218,7 +4402,7 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.9.0",
+            "pipeline_version": "1.10.0",
             "live_zones_count": len(all_zones),
             "sources": source_health,
             "fx_eur": fx_eur,
@@ -4293,7 +4477,7 @@ def main():
         )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.9.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, global_history={len((global_history or {}).get('countries', {}))}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.10.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, global_history={len((global_history or {}).get('countries', {}))}, de_7d_prices={len((global_history or {}).get('de_lu_prices_7d', []))}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
