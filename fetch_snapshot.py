@@ -39,10 +39,23 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 19,
-    "version_name": "1.13.0",
+    "version_code": 20,
+    "version_name": "1.14.0",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 20,
+            "name": "1.14.0",
+            "date": "2026-12-17",
+            "notes": [
+                "Alle 35 europäischen Strompreiszonen laden jetzt sofort im reinen Börsenpreis (ohne deutsche Netzentgelt-Verzerrung) inkl. Vergleich zu Deutschland",
+                "Europa-Preis-Ranking mit Platzierungsnummer (#1–#35) in der Statistik & Detailansicht",
+                "Live-Börsenpreise in Landeswährung & ct/kWh (€) jetzt auch für Australien (NEM), Neuseeland & Kanada (Ontario)",
+                "Rollierendes 30-Tage-Archiv für weltweite Live-Länder (USA, Australien, Kanada, Brasilien, Argentinien, Neuseeland, Taiwan)",
+                "Persistenter 7-Tage-MaStR-Cache für PLZ & Landkreise (alte Werte erscheinen sofort und aktualisieren im Hintergrund ab > 7 Tagen)",
+                "Preis-Spread & Volatilität, 5-Tage-Preisschock-/Dunkelflauten-Risiko-Score, Live-Grenzfluss-CO₂-Effekt & Prognose-Treffsicherheit",
+            ],
+        },
         {
             "code": 19,
             "name": "1.13.0",
@@ -2153,6 +2166,40 @@ def fetch_openelectricity_au(
         "regions": regions_out,
     } if regions_out else prev_au_detail
 
+    # Fetch AU-NEM hourly wholesale price (AUD/MWh) when NEM region succeeded (stays well within 600 req/day)
+    if au_detail and isinstance(au_detail.get("regions"), list):
+        nem_reg = next((r for r in au_detail["regions"] if r.get("id") == "NEM"), None)
+        if nem_reg is not None:
+            p_url = "https://api.openelectricity.org.au/v4/market/network/NEM?metrics=price&interval=1h&limit=24"
+            p_code, p_body = http_get(p_url, timeout=18, headers=hdrs)
+            p_slots: list[list] = []
+            if p_code == 200 and p_body:
+                try:
+                    proot = json.loads(p_body)
+                    by_p_ts: dict[int, list[float]] = {}
+                    for block in proot.get("data", []):
+                        for res in block.get("results", []):
+                            for pt in res.get("data", []):
+                                if isinstance(pt, list) and len(pt) >= 2 and pt[1] is not None:
+                                    try:
+                                        ts_s = int(datetime.fromisoformat(str(pt[0]).replace("Z", "+00:00")).timestamp())
+                                        by_p_ts.setdefault(ts_s, []).append(float(pt[1]))
+                                    except Exception:
+                                        pass
+                    for ts_s in sorted(by_p_ts.keys())[-24:]:
+                        vals = by_p_ts[ts_s]
+                        p_slots.append([ts_s, round(sum(vals) / len(vals), 2)])
+                except Exception:
+                    p_slots = []
+            if not p_slots and isinstance(prev_au_detail, dict):
+                prev_nem = next((r for r in prev_au_detail.get("regions", []) if r.get("id") == "NEM"), None)
+                if prev_nem and prev_nem.get("price_slots"):
+                    p_slots = prev_nem["price_slots"]
+            if p_slots:
+                nem_reg["price_currency"] = "AUD"
+                nem_reg["price_source"] = "Open Electricity NEM (AUD/MWh)"
+                nem_reg["price_slots"] = p_slots
+
     return zones_out, au_detail, {
         "source_id": "openelectricity",
         "status": "OK" if zones_out else ("PARTIAL" if prev_au_detail else "ERROR"),
@@ -2230,13 +2277,51 @@ def fetch_canada_live(now_utc: datetime, prev_ca_detail: dict | None = None) -> 
                 if m_on and on_slots:
                     for k, v in latest_on.items():
                         combined_latest[k] = combined_latest.get(k, 0.0) + v
-                    ca_regions.append({
+                    # Fetch live IESO Ontario 5-min zonal price XML & merge into rolling 24h hourly CAD/MWh
+                    prev_on_prices: dict[int, float] = {}
+                    if isinstance(prev_ca_detail, dict):
+                        prev_on_reg = next((r for r in prev_ca_detail.get("regions", []) if r.get("id") == "CA-ON"), None)
+                        if isinstance(prev_on_reg, dict):
+                            for pair in prev_on_reg.get("price_slots", []):
+                                if isinstance(pair, list) and len(pair) >= 2:
+                                    prev_on_prices[int(pair[0])] = float(pair[1])
+                    zp_code, zp_xml = http_get("https://reports-public.ieso.ca/public/RealtimeOntarioZonalPrice/PUB_RealtimeOntarioZonalPrice.xml", timeout=15)
+                    if zp_code == 200 and zp_xml:
+                        try:
+                            zroot = ET.fromstring(zp_xml)
+                            d_date, d_hour = "", None
+                            lmp_vals = []
+                            for zel in zroot.iter():
+                                zt = zel.tag.split("}")[-1]
+                                if zt == "DeliveryDate" and zel.text:
+                                    d_date = zel.text.strip()[:10]
+                                elif zt == "DeliveryHour" and zel.text:
+                                    d_hour = int(zel.text.strip())
+                                elif zt == "LmpCap" and zel.text and zel.text.strip():
+                                    try:
+                                        lmp_vals.append(float(zel.text.strip()))
+                                    except Exception:
+                                        pass
+                            if d_date and d_hour is not None and lmp_vals:
+                                est_tz = ZoneInfo("America/Toronto")
+                                h_dt = datetime.strptime(d_date, "%Y-%m-%d").replace(tzinfo=est_tz) + timedelta(hours=max(0, d_hour - 1))
+                                h_ts = int(h_dt.astimezone(timezone.utc).timestamp())
+                                prev_on_prices[h_ts] = round(sum(lmp_vals) / len(lmp_vals), 2)
+                        except Exception:
+                            pass
+                    on_price_slots = [[t, prev_on_prices[t]] for t in sorted(prev_on_prices.keys())[-24:]]
+                    on_entry = {
                         "id": "CA-ON",
                         "name_de": "Ontario (IESO)",
                         "updated_utc": on_slots[-1]["ts"],
                         **m_on,
                         "generation": on_slots,
-                    })
+                    }
+                    if on_price_slots:
+                        on_entry["price_currency"] = "CAD"
+                        on_entry["price_source"] = "IESO Ontario Zonal Price (CAD/MWh)"
+                        on_entry["price_slots"] = on_price_slots
+                    ca_regions.append(on_entry)
         except Exception:
             pass
 
@@ -2696,6 +2781,30 @@ def fetch_new_zealand_em6(now_utc: datetime, prev_nz_detail: dict | None = None)
             return None, prev_nz_detail, {"source_id": "em6_nz", "status": "ERROR", "zones_updated": 0, "message": "NZ em6 Zeitstempel fehlt"}
 
         rolling = [slot_by_ts[t] for t in sorted(slot_by_ts.keys())[-48:]]
+        # Fetch keyless live NZ regional wholesale prices (NZD/MWh) & keep 48-interval rolling history
+        prev_nz_prices: dict[int, float] = {}
+        if isinstance(prev_nz_detail, dict) and prev_nz_detail.get("regions"):
+            for pair in prev_nz_detail["regions"][0].get("price_slots", []):
+                if isinstance(pair, list) and len(pair) >= 2:
+                    prev_nz_prices[int(pair[0])] = float(pair[1])
+        np_code, np_body = http_get("https://api.em6.co.nz/ords/em6/data_api/region/price", timeout=14, headers={"Accept": "application/json"})
+        if np_code == 200 and np_body:
+            try:
+                p_items = json.loads(np_body).get("items", [])
+                by_nz_ts: dict[int, list[float]] = {}
+                for pit in p_items:
+                    pts = str(pit.get("timestamp", "")).strip()
+                    pval = pit.get("price")
+                    if pts and pval is not None:
+                        p_ts = int(datetime.fromisoformat(pts.replace("Z", "+00:00")).timestamp())
+                        by_nz_ts.setdefault(p_ts, []).append(float(pval))
+                for p_ts, p_list in by_nz_ts.items():
+                    if p_list:
+                        prev_nz_prices[p_ts] = round(sum(p_list) / len(p_list), 2)
+            except Exception:
+                pass
+        nz_price_slots = [[t, prev_nz_prices[t]] for t in sorted(prev_nz_prices.keys())[-48:]]
+
         _, ren_pct, co2_direct = latest_item
         co2_life = round(co2_direct * 1.12, 1)
         nz_snap = {
@@ -2712,20 +2821,25 @@ def fetch_new_zealand_em6(now_utc: datetime, prev_nz_detail: dict | None = None)
             "dominant_source": "hydro",
             "source": "em6 / Transpower NZ (30-Min Live)",
         }
+        nz_reg_entry = {
+            "id": "NZ",
+            "name_de": "Neuseeland (Transpower / em6)",
+            "updated_utc": latest_ts,
+            "co2_lifecycle": co2_life,
+            "co2_direct": round(co2_direct, 1),
+            "ren_pct": round(ren_pct, 1),
+            "carbon_free_pct": round(ren_pct, 1),
+            "dominant_source": "hydro",
+            "generation": rolling,
+        }
+        if nz_price_slots:
+            nz_reg_entry["price_currency"] = "NZD"
+            nz_reg_entry["price_source"] = "em6 / Transpower NZ Ø (NZD/MWh)"
+            nz_reg_entry["price_slots"] = nz_price_slots
         nz_detail = {
             "source": "em6 / Transpower Neuseeland (30-Min Live · Anteile in %)",
             "unit_is_percent": True,
-            "regions": [{
-                "id": "NZ",
-                "name_de": "Neuseeland (Transpower / em6)",
-                "updated_utc": latest_ts,
-                "co2_lifecycle": co2_life,
-                "co2_direct": round(co2_direct, 1),
-                "ren_pct": round(ren_pct, 1),
-                "carbon_free_pct": round(ren_pct, 1),
-                "dominant_source": "hydro",
-                "generation": rolling,
-            }],
+            "regions": [nz_reg_entry],
         }
         return nz_snap, nz_detail, {
             "source_id": "em6_nz",
@@ -3710,6 +3824,155 @@ def decrypt_prev_enc_files(feed_key_hex: str) -> None:
         pass
 
 
+def fetch_fx_eur(now_utc: datetime, prev_snapshot: dict | None) -> dict:
+    """Fetches 1x daily ECB reference FX rates EUR -> AUD, NZD, CAD via Frankfurter.dev."""
+    now_ts = int(now_utc.timestamp())
+    prev_fx = (prev_snapshot or {}).get("meta", {}).get("fx_eur") if isinstance(prev_snapshot, dict) else None
+    if isinstance(prev_fx, dict) and (now_ts - int(prev_fx.get("updated_utc", 0))) < 64800 and prev_fx.get("rates"):
+        return prev_fx
+    code, body = http_get("https://api.frankfurter.dev/v1/latest?from=EUR&to=AUD,NZD,CAD", timeout=12)
+    if code == 200 and body:
+        try:
+            d = json.loads(body)
+            rates = d.get("rates", {})
+            if all(k in rates for k in ("AUD", "NZD", "CAD")):
+                return {
+                    "base": "EUR",
+                    "date": str(d.get("date", now_utc.strftime("%Y-%m-%d"))),
+                    "updated_utc": now_ts,
+                    "rates": {
+                        "AUD": round(float(rates["AUD"]), 4),
+                        "NZD": round(float(rates["NZD"]), 4),
+                        "CAD": round(float(rates["CAD"]), 4),
+                    },
+                }
+        except Exception:
+            pass
+    if isinstance(prev_fx, dict) and prev_fx.get("rates"):
+        return prev_fx
+    return {
+        "base": "EUR",
+        "date": "fallback",
+        "updated_utc": now_ts,
+        "rates": {"AUD": 1.67, "NZD": 2.00, "CAD": 1.54},
+    }
+
+
+def _slot_summary_metrics(sl: dict) -> dict | None:
+    g_map = {
+        "solar": float(sl.get("sol") or 0.0),
+        "wind_onshore": float(sl.get("won") or 0.0),
+        "wind_offshore": float(sl.get("wof") or 0.0),
+        "hydro": float(sl.get("hyd") or 0.0),
+        "biomass": float(sl.get("bio") or 0.0),
+        "nuclear": float(sl.get("nuc") or 0.0),
+        "gas": float(sl.get("gas") or 0.0),
+        "hard_coal": float(sl.get("hc") or 0.0),
+        "lignite": float(sl.get("lig") or 0.0),
+        "oil": float(sl.get("oil") or 0.0),
+        "other": float(sl.get("oth") or 0.0),
+    }
+    return compute_mix_metrics(g_map) or None
+
+
+def update_global_history(
+    now_utc: datetime,
+    us_detail: dict | None,
+    global_countries: dict[str, dict],
+    prev_history: dict | None,
+) -> dict:
+    """
+    Maintains a rolling archive for non-European live countries (US, AU, CA, BR, AR, NZ, TW):
+      - hourly_days: latest 7 UTC days of full GenerationSlots (powers Origin-Chart + CO2 Zeitreise)
+      - daily_summary: latest 30 UTC days of daily average CO2, renewable % & dominant fuel
+    """
+    prev_countries = (prev_history or {}).get("countries", {}) if isinstance(prev_history, dict) else {}
+    out_countries: dict[str, dict] = {}
+
+    sources: list[tuple[str, list[dict]]] = []
+    if isinstance(us_detail, dict) and us_detail.get("regions"):
+        us_reg = next((r for r in us_detail["regions"] if r.get("id") == "US48"), us_detail["regions"][0])
+        sources.append(("US", list(us_reg.get("generation", []))))
+
+    pref_reg = {"AU": "NEM", "CA": "CA-ON", "BR": "SIN", "AR": "AR", "NZ": "NZ", "TW": "TW"}
+    for cc in ("AU", "CA", "BR", "AR", "NZ", "TW"):
+        c_entry = global_countries.get(cc)
+        if not isinstance(c_entry, dict) or not c_entry.get("regions"):
+            continue
+        target_id = pref_reg.get(cc, "")
+        reg = next((r for r in c_entry["regions"] if r.get("id") == target_id), c_entry["regions"][0])
+        sources.append((cc, list(reg.get("generation", []))))
+
+    all_ccs = set(prev_countries.keys()) | {cc for cc, _ in sources}
+    latest_by_cc = {cc: slots for cc, slots in sources}
+
+    for cc in sorted(all_ccs):
+        prev_cc = prev_countries.get(cc, {}) if isinstance(prev_countries.get(cc), dict) else {}
+        hourly_days: dict[str, list[dict]] = {}
+        raw_hd = prev_cc.get("hourly_days", {})
+        if isinstance(raw_hd, dict):
+            for d_str, s_list in raw_hd.items():
+                if isinstance(s_list, list):
+                    hourly_days[d_str] = list(s_list)
+
+        daily_map: dict[str, dict] = {}
+        for ds in prev_cc.get("daily_summary", []):
+            if isinstance(ds, dict) and ds.get("date"):
+                daily_map[str(ds["date"])] = dict(ds)
+
+        new_slots = latest_by_cc.get(cc, [])
+        touched_days: set[str] = set()
+        for sl in new_slots:
+            if not isinstance(sl, dict) or "ts" not in sl:
+                continue
+            ts_s = int(sl["ts"])
+            # Bucket hourly-aligned or keep raw timestamp per UTC day (deduped by ts)
+            day_str = datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%d")
+            day_list = hourly_days.setdefault(day_str, [])
+            day_by_ts = {int(x["ts"]): x for x in day_list if isinstance(x, dict) and "ts" in x}
+            day_by_ts[ts_s] = sl
+            hourly_days[day_str] = [day_by_ts[t] for t in sorted(day_by_ts.keys())]
+            touched_days.add(day_str)
+
+        for d_str in touched_days:
+            d_slots = hourly_days.get(d_str, [])
+            co2_l, co2_d, ren_l, dom_l = [], [], [], []
+            for sl in d_slots:
+                m = _slot_summary_metrics(sl)
+                if not m:
+                    continue
+                co2_l.append(m["co2_lifecycle"])
+                co2_d.append(m["co2_direct"])
+                ren_val = sl.get("ren") if sl.get("ren") is not None else m["ren_pct"]
+                ren_l.append(float(ren_val))
+                if m.get("dominant_source"):
+                    dom_l.append(m["dominant_source"])
+            if co2_l:
+                dom = Counter(dom_l).most_common(1)[0][0] if dom_l else None
+                daily_map[d_str] = {
+                    "date": d_str,
+                    "avg_co2_life": round(sum(co2_l) / len(co2_l), 1),
+                    "avg_co2_direct": round(sum(co2_d) / len(co2_d), 1),
+                    "avg_ren_pct": round(sum(ren_l) / len(ren_l), 1),
+                    "dominant": dom,
+                    "hours": len(d_slots),
+                }
+
+        kept_day_keys = sorted(hourly_days.keys())[-7:]
+        trimmed_hourly = {k: hourly_days[k] for k in kept_day_keys}
+        kept_summary = [daily_map[k] for k in sorted(daily_map.keys())[-30:]]
+        if trimmed_hourly or kept_summary:
+            out_countries[cc] = {
+                "hourly_days": trimmed_hourly,
+                "daily_summary": kept_summary,
+            }
+
+    return {
+        "generated_at_utc": int(now_utc.timestamp()),
+        "countries": out_countries,
+    }
+
+
 def publish_encrypted_pages(feed_key_hex: str, feed_slug: str) -> None:
     pages_dir = Path("pages")
     pages_dir.mkdir(parents=True, exist_ok=True)
@@ -3763,6 +4026,7 @@ def main():
     prev_global_details = load_prev_json("global_details.json") or {}
     prev_countries = prev_global_details.get("countries", {}) if isinstance(prev_global_details, dict) else {}
     prev_profiles = load_prev_json("world_profiles.json")
+    prev_global_history = load_prev_json("global_history.json")
 
     all_zones: list[dict] = []
     source_health: list[dict] = []
@@ -3930,8 +4194,12 @@ def main():
         if isinstance(entry, dict) and entry.get("regions"):
             global_countries_out[ck] = entry
 
+    fx_eur = fetch_fx_eur(now_utc, prev_snapshot)
+    global_history = update_global_history(now_utc, us_detail, global_countries_out, prev_global_history)
+
     global_details = {
         "generated_at_utc": now_ts,
+        "fx_eur": fx_eur,
         "countries": global_countries_out,
     }
 
@@ -3939,9 +4207,10 @@ def main():
         "meta": {
             "generated_at_utc": now_ts,
             "generated_at": now_utc.isoformat(),
-            "pipeline_version": "1.8.1",
+            "pipeline_version": "1.9.0",
             "live_zones_count": len(all_zones),
             "sources": source_health,
+            "fx_eur": fx_eur,
             "latest_app": APP_RELEASE_MANIFEST,
         },
         "zones": all_zones,
@@ -4006,9 +4275,14 @@ def main():
             json.dumps(world_profiles, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
+    if global_history:
+        (OUT_DIR / "global_history.json").write_text(
+            json.dumps(global_history, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
 
     publish_encrypted_pages(feed_key_hex, feed_slug)
-    print(f"Snapshot generated v1.8.1: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
+    print(f"Snapshot generated v1.9.0: {len(all_zones)} live zones, global_countries={len(global_countries_out)}, global_history={len((global_history or {}).get('countries', {}))}, world_profiles={len((world_profiles or {}).get('countries', {}))}, prices={len(eu_price_cache.get('zones', {}))}, trade_periods={len(trade_de.get('periods', {}))}, gsi_districts={len((germany_gsi or {}).get('scores', {}))}.")
 
 
 if __name__ == "__main__":
