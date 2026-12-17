@@ -39,10 +39,21 @@ PREV_DIR = Path("prev")
 USER_AGENT = "ReGrid-Snapshot-Pipeline/1.0 (+https://github.com/regrid-app)"
 
 APP_RELEASE_MANIFEST = {
-    "version_code": 20,
-    "version_name": "1.14.0",
+    "version_code": 21,
+    "version_name": "1.14.1",
     "released_date": "2026-12-17",
     "releases": [
+        {
+            "code": 21,
+            "name": "1.14.1",
+            "date": "2026-12-17",
+            "notes": [
+                "Transparente Preis-Aufschlüsselung direkt über jeder Strompreis-Grafik (Börse netto vs. Abgaben/Netzentgelte/MwSt. vs. Endpreis)",
+                "Saubere Y-Achsen-Skalierung für ausländische Strompreis-Diagramme & Erklärung zu DE-Endpreis vs. EU-Ranking",
+                "Direkter „Nach Updates suchen“-Button in den Einstellungen & sofortiger Update-Check bei Systemprüfung",
+                "Bugfixes: Länder-spezifischer CSV-Export, Welt-Archiv-KPI-Sync, Reisemodus-Tarif-Fix & EZB-Lizenzhinweis",
+            ],
+        },
         {
             "code": 20,
             "name": "1.14.0",
